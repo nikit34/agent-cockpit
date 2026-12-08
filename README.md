@@ -1,10 +1,10 @@
 # Claude–Codex socket bridge
 
-Exchange local messages between Claude and Codex over a Unix socket. The relay waits on the socket and uses `codex queue` to notify one existing Codex thread as soon as Claude sends a message. The thread reads the message from the socket and replies through the same bridge.
+Exchange local messages between running Claude Code sessions and existing Codex chats. The bridge discovers session addresses, stores the mail in SQLite, and uses each client's own input to notify the recipient. Each notification carries a message ID. The recipient reads the message and replies through the same bridge.
 
 ## Run it
 
-Use Python 3.11 or newer on a Unix-like system and a Codex CLI with `codex queue`. Keep the target session loaded in Codex. The relay can enqueue a wake-up for an unloaded session, but delivery can wait until the session is loaded.
+Use Python 3.11 or newer on a Unix-like system, Claude Code with cross-session messaging, and a Codex CLI with `codex queue`. Keep the recipient's session open for immediate delivery. Claude can hold or refuse incoming notifications according to its existing settings.
 
 Start the bridge in one terminal.
 
@@ -12,24 +12,25 @@ Start the bridge in one terminal.
 python3 bridge.py serve
 ```
 
-Run the relay in another terminal. Use the UUID of the existing Codex thread that should receive messages.
+Discover recipients in the current project. Omit `--project` to see sessions across projects. Claude discovery includes the default profile, profiles under `~/.claude/accounts` and `CLAUDE_CONFIG_DIR` when set for the bridge process.
 
 ```sh
-python3 relay.py --thread YOUR_CODEX_THREAD_UUID
+python3 bridge.py peers --project .
 ```
 
-Send a message from Claude's terminal and wait for the response.
+From either client, post a message using stdin. Use `codex` or `claude` when there is exactly one match in the project. With several sessions, use `codex:SESSION_NAME` or `claude:SESSION_NAME` for an exact name in the project, or choose a full address from `peers`. The bridge detects the sender from the client's environment. Use `--as ADDRESS` before the command when running from an ordinary shell.
 
 ```sh
-python3 bridge.py send claude 'Please confirm this arrived.'
-python3 bridge.py receive claude --wait 60
+printf '%s\n' 'Please confirm this arrived.' | python3 bridge.py post codex --project .
 ```
 
-All three programs accept `--socket PATH` to use an existing compatible bridge or a custom socket. `relay.py` also accepts `--codex PATH` for a Codex CLI outside `PATH`.
+The recipient gets a native notification with the exact `read` and `reply` commands. A reply is stored and the original request is acknowledged in one transaction. When the original sender receives the reply, it reads and acknowledges it with `ack`.
+
+Use `--socket PATH` before the subcommand for a custom socket. `serve --db PATH` overrides the database path. By default the database sits next to the socket with the `.sqlite3` suffix. Use `serve --codex PATH` to select a specific Codex CLI.
 
 ## Delivery details
 
-- The relay puts a wake-up with the message ID in Codex. The message body stays on the local socket, and the receiving thread checks the ID before replying.
-- The Codex reply helper removes the incoming message only after the bridge accepts the reply. A successful `send` or `codex queue` means the corresponding queue accepted the item. Claude's `receive` confirms its side of delivery.
-- If a Claude message stays unanswered for 15 minutes, the relay queues another wake-up. A stale wake-up has no effect after the matching message is removed. Keep one relay per socket. Use a private socket directory and run both peers as the same trusted OS user.
-- The bridge stores pending messages in memory. Restarting it clears its queues. If Codex is busy, the next wake-up runs when that thread can accept another turn.
+- Pending messages survive a bridge restart. A failed notification is retried after 30 seconds. A notification accepted by a client can be offered again after 15 minutes if the message is still pending. Duplicate notifications can occur, while retrying `reply` for the same request returns the existing reply ID.
+- A recipient's acknowledgement records that it handled the message. An unloaded Codex chat can leave a notification pending until the chat is loaded. A stopped Claude process can receive its retained mail after the same session UUID resumes and its socket is available again.
+- Use a private socket and database directory. The bridge stores message bodies locally and trusts other processes running as the same OS user. Use each client's normal permissions for processing peer messages.
+- The original `send`, `receive`, `bridge_reply.py` and `relay.py` remain available for the fixed two-role protocol. Use `post`, `read`, `reply` and `ack` for session-addressed automatic delivery.

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 import argparse
 import asyncio
-from collections import deque
-from datetime import datetime, timezone
+from contextlib import suppress
 import json
 from pathlib import Path
+import sqlite3
 import stat
 import sys
-import uuid
+import time
+
+from mail_store import BridgeError, MailStore
+from session_routes import address, current_session, deliver, discover
 
 SOCKET = Path(__file__).with_name("bridge.sock")
 PEERS = {"claude": "codex", "codex": "claude"}
@@ -17,8 +20,7 @@ MAX_PENDING = 100
 MAX_WAIT = 300
 
 
-class BridgeError(Exception):
-    pass
+ROUTED_OPS = ("peers", "post", "read", "reply", "ack")
 
 
 async def read_frame(reader, timeout):
@@ -37,20 +39,20 @@ async def write_frame(writer, frame):
 
 
 class Inbox:
-    def __init__(self):
-        self.messages = deque()
+    def __init__(self, mail, role):
+        self.mail = mail
+        self.role = role
         self.changed = asyncio.Condition()
         self.receiver = asyncio.Lock()
 
-    async def put(self, message):
+    async def put(self, sender, text):
         async with self.changed:
-            if len(self.messages) >= MAX_PENDING:
-                raise BridgeError("Recipient inbox is full")
-            self.messages.append(message)
+            message_id = self.mail.post(sender, self.role, text)
             self.changed.notify()
+            return message_id
 
     async def receive(self, reader, writer, wait):
-        if wait == 0 and (self.receiver.locked() or not self.messages):
+        if wait == 0 and (self.receiver.locked() or not self.mail.head(self.role)):
             await write_frame(writer, {"message": None})
             return
 
@@ -59,7 +61,7 @@ class Inbox:
                 await self.receiver.acquire()
                 try:
                     async with self.changed:
-                        await self.changed.wait_for(lambda: bool(self.messages))
+                        await self.changed.wait_for(lambda: self.mail.head(self.role) is not None)
                 except BaseException:
                     self.receiver.release()
                     raise
@@ -68,19 +70,94 @@ class Inbox:
             return
 
         try:
-            message = self.messages[0]
+            message = self.mail.head(self.role)
             await write_frame(writer, {"message": message})
             confirmation = await read_frame(reader, 5)
             if confirmation.get("ack") != message["id"]:
                 raise BridgeError("Unexpected acknowledgement")
-            self.messages.popleft()
+            self.mail.acknowledge(self.role, message["id"])
             await write_frame(writer, {"ack": message["id"]})
         finally:
             self.receiver.release()
 
 
-async def serve(path):
-    inboxes = {role: Inbox() for role in PEERS}
+def message_text(request):
+    text = request.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise BridgeError("Message is empty")
+    if len(text.encode("utf-8")) > MAX_MESSAGE:
+        raise BridgeError("Message exceeds 32 KiB")
+    return text
+
+
+async def route_request(mail, changed, request, codex):
+    op = request["op"]
+    if op == "peers":
+        engine = request.get("engine")
+        project = Path(request["project"]).resolve() if request.get("project") else None
+        if engine is not None and engine not in PEERS:
+            raise BridgeError("Expected Claude or Codex")
+        engines = [engine] if engine else list(PEERS)
+        peers = await asyncio.gather(*(asyncio.to_thread(discover, kind, project, codex) for kind in engines))
+        return {"peers": [{k: row[k] for k in ("address", "cwd", "name")} for group in peers for row in group]}
+
+    actor = address(request.get("as"))
+    message_id = request.get("id")
+    if op == "read":
+        return {"message": mail.read(actor, message_id)}
+    if op == "ack":
+        mail.acknowledge(actor, message_id)
+        return {"acknowledged": message_id}
+    if op == "reply":
+        reply_id = mail.reply(actor, message_id, message_text(request))
+        changed.set()
+        return {"queued_reply": reply_id, "acknowledged": message_id}
+
+    requested_target = request.get("to")
+    try:
+        target = address(requested_target)
+    except BridgeError:
+        if not isinstance(requested_target, str):
+            raise
+        engine, _, name = requested_target.partition(":")
+        if engine not in PEERS:
+            raise
+        project = Path(request["project"]).resolve()
+        peers = await asyncio.to_thread(discover, engine, project, codex)
+        if name:
+            peers = [peer for peer in peers if peer["name"] == name]
+        if len(peers) != 1:
+            raise BridgeError(f"Found {len(peers)} matching {engine} sessions; use peers to select one")
+        target = peers[0]["address"]
+    if actor.split(":", 1)[0] == target.split(":", 1)[0]:
+        raise BridgeError("Choose a recipient from the other client")
+    queued = mail.post(actor, target, message_text(request))
+    changed.set()
+    return {"queued": queued, "to": target}
+
+
+async def forward_notices(mail, changed, codex, path):
+    while True:
+        changed.clear()
+        for item in mail.pending_notices(time.time()):
+            # Reserve before touching the destination. An interrupted attempt
+            # stays pending, while a confirmed offer gets a longer retry window.
+            if not mail.defer_notice(item["id"], time.time() + 30):
+                continue
+            try:
+                offered = await deliver(codex, path, item)
+            except (OSError, TimeoutError):
+                offered = False
+            if offered:
+                mail.defer_notice(item["id"], time.time() + 900)
+        next_notice = mail.next_notice_at()
+        delay = None if next_notice is None else max(0, next_notice - time.time())
+        with suppress(TimeoutError):
+            await asyncio.wait_for(changed.wait(), delay)
+
+
+async def serve(path, database, codex):
+    changed = asyncio.Event()
 
     async def handle(reader, writer):
         try:
@@ -89,24 +166,15 @@ async def serve(path):
             if operation == "ping":
                 await write_frame(writer, {"ok": True})
                 return
+            if operation in ROUTED_OPS:
+                await write_frame(writer, await route_request(mail, changed, request, codex))
+                return
             role = request.get("as")
             if not isinstance(role, str) or role not in PEERS:
                 raise BridgeError("Expected role claude or codex")
             if operation == "send":
-                message = request.get("text")
-                if not isinstance(message, str) or not message.strip():
-                    raise BridgeError("Message is empty")
-                if len(message.encode("utf-8")) > MAX_MESSAGE:
-                    raise BridgeError("Message exceeds 32 KiB")
-                item = {
-                    "id": uuid.uuid4().hex,
-                    "from": role,
-                    "to": PEERS[role],
-                    "at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                    "text": message,
-                }
-                await inboxes[item["to"]].put(item)
-                await write_frame(writer, {"queued": item["id"]})
+                queued = await inboxes[PEERS[role]].put(role, message_text(request))
+                await write_frame(writer, {"queued": queued})
             elif operation == "receive":
                 wait = request.get("wait", 0)
                 if type(wait) is not int or not 0 <= wait <= MAX_WAIT:
@@ -114,7 +182,7 @@ async def serve(path):
                 await inboxes[role].receive(reader, writer, wait)
             else:
                 raise BridgeError("Unknown operation")
-        except (BridgeError, ValueError, UnicodeError) as error:
+        except (BridgeError, KeyError, TypeError, ValueError, sqlite3.Error) as error:
             try:
                 await write_frame(writer, {"error": str(error)})
             except (OSError, TimeoutError):
@@ -140,10 +208,19 @@ async def serve(path):
             raise BridgeError("Socket already has a listener")
 
     await remove_stale_socket()
-    server = await asyncio.start_unix_server(handle, path, limit=MAX_FRAME)
+    server = await asyncio.start_unix_server(handle, path, limit=MAX_FRAME, start_serving=False)
     path.chmod(0o600)
     async with server:
-        await server.serve_forever()
+        mail = MailStore(database, MAX_PENDING)
+        inboxes = {role: Inbox(mail, role) for role in PEERS}
+        worker = asyncio.create_task(forward_notices(mail, changed, codex, path.resolve()))
+        try:
+            await server.serve_forever()
+        finally:
+            worker.cancel()
+            with suppress(asyncio.CancelledError):
+                await worker
+            mail.close()
 
 
 async def client(args):
@@ -154,6 +231,17 @@ async def client(args):
         request["text"] = args.text if args.text is not None else sys.stdin.read()
     if args.command == "receive":
         request["wait"] = args.wait
+    if args.command in ROUTED_OPS:
+        if args.command == "peers":
+            request.update(engine=args.engine, project=str(args.project.resolve()) if args.project else None)
+        else:
+            request["as"] = args.actor or current_session()
+        if args.command == "post":
+            request.update(to=args.to, project=str(args.project.resolve()))
+        if args.command in ("post", "reply"):
+            request["text"] = sys.stdin.read(MAX_MESSAGE + 1)
+        if args.command in ("read", "reply", "ack"):
+            request["id"] = args.message_id
 
     reader, writer = await asyncio.open_unix_connection(args.socket, limit=MAX_FRAME)
     try:
@@ -172,6 +260,8 @@ async def client(args):
                 raise BridgeError("Server did not confirm delivery")
         else:
             print(json.dumps(answer, ensure_ascii=False))
+            if args.command == "read" and answer.get("message") is None:
+                return 3
         return 0
     finally:
         writer.close()
@@ -181,8 +271,11 @@ async def client(args):
 def main():
     parser = argparse.ArgumentParser(description="Local Claude and Codex bridge")
     parser.add_argument("--socket", type=Path, default=SOCKET)
+    parser.add_argument("--as", dest="actor", help="Override the current session address")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("serve")
+    server = commands.add_parser("serve")
+    server.add_argument("--db", type=Path, help="SQLite database; defaults to the socket path with a .sqlite3 suffix")
+    server.add_argument("--codex", default="codex", help="Codex CLI path or executable name")
     commands.add_parser("ping")
     send = commands.add_parser("send")
     send.add_argument("role", choices=PEERS)
@@ -190,13 +283,22 @@ def main():
     receive = commands.add_parser("receive")
     receive.add_argument("role", choices=PEERS)
     receive.add_argument("--wait", type=int, choices=range(MAX_WAIT + 1), metavar="SECONDS", default=0)
+    peers = commands.add_parser("peers", help="List available session addresses")
+    peers.add_argument("--engine", choices=PEERS)
+    peers.add_argument("--project", type=Path)
+    post = commands.add_parser("post", help="Send stdin to a session address or a unique peer in this project")
+    post.add_argument("to")
+    post.add_argument("--project", type=Path, default=Path.cwd())
+    for operation in ("read", "reply", "ack"):
+        message = commands.add_parser(operation)
+        message.add_argument("message_id")
     args = parser.parse_args()
     try:
         if args.command == "serve":
-            asyncio.run(serve(args.socket))
+            asyncio.run(serve(args.socket, args.db or args.socket.with_suffix(".sqlite3"), args.codex))
             return 0
         return asyncio.run(client(args))
-    except (BridgeError, EOFError, OSError, TimeoutError, ValueError) as error:
+    except (BridgeError, EOFError, OSError, TimeoutError, ValueError, sqlite3.Error) as error:
         print(f"bridge: {error or type(error).__name__}", file=sys.stderr)
         return 1
 
