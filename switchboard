@@ -2109,7 +2109,7 @@ main { max-width: 1320px; margin: 0 auto; padding: 22px 28px 48px; }
 .spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin .8s linear infinite; display: none; }
 .busy .spinner { display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.hint { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin-bottom: 22px; min-height: 48px; }
+.hint { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin-bottom: 22px; min-height: 50px; }
 .hint.active { border-color: var(--accent); background: var(--accent-weak); }
 .hint.idle { background: transparent; border-color: transparent; color: var(--muted); padding-left: 2px; }
 button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 8px; padding: 4px 11px; cursor: pointer; white-space: nowrap; }
