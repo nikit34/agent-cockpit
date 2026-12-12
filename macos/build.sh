@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(dirname "$here")
+out="$root/dist"
+app="$out/Claude Chrome.app"
+rm -rf "$app" "$out/AppIcon.iconset" "$out/make-icon"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$out/AppIcon.iconset"
+swiftc -O -swift-version 5 "$here/ClaudeChrome.swift" -o "$app/Contents/MacOS/ClaudeChrome"
+swiftc -O -swift-version 5 "$here/make-icon.swift" -o "$out/make-icon"
+"$out/make-icon" "$out/AppIcon.iconset"
+iconutil -c icns "$out/AppIcon.iconset" -o "$app/Contents/Resources/AppIcon.icns"
+cp "$root/claude-chrome" "$app/Contents/Resources/claude-chrome"
+chmod 755 "$app/Contents/Resources/claude-chrome"
+cp "$here/Info.plist" "$app/Contents/Info.plist"
+codesign --force --deep --sign - "$app"
+echo "Собрано: $app"
+if [ "${1:-}" = "--install" ]; then
+    mkdir -p "$HOME/Applications"
+    rm -rf "$HOME/Applications/Claude Chrome.app"
+    cp -R "$app" "$HOME/Applications/"
+    echo "Установлено: $HOME/Applications/Claude Chrome.app"
+fi

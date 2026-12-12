@@ -1889,6 +1889,15 @@ async function act(path, body, sess) {
   await load(false);
 }
 
+function copyText(text) {
+  const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.copy;
+  if (native) {
+    native.postMessage(text);
+    return Promise.resolve();
+  }
+  return navigator.clipboard.writeText(text);
+}
+
 function select(id) {
   selected = id;
   applySelection();
@@ -1974,7 +1983,7 @@ $("hint").addEventListener("click", (e) => {
   if (!btn) return;
   if (btn.hasAttribute("data-cancel")) select(null);
   else if (btn.hasAttribute("data-unpin")) { const s = sessionById(btn.dataset.unpin); notice = null; act("/api/attach", {session: s.id, profile: null}, s); }
-  else if (btn.hasAttribute("data-copy")) navigator.clipboard.writeText(phrase).then(() => toast("Фраза скопирована, вставь ее в открытую сессию"), () => toast(phrase, "warn"));
+  else if (btn.hasAttribute("data-copy")) copyText(phrase).then(() => toast("Фраза скопирована, вставь ее в открытую сессию"), () => toast(phrase, "warn"));
   else if (btn.hasAttribute("data-dismiss")) { notice = null; renderHint(); }
 });
 
