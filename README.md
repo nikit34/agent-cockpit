@@ -32,7 +32,7 @@
 
 <img src="docs/picking.png" alt="Выбрана сессия research, подходящие браузеры подсвечены, у остальных написана причина">
 
-Слева приложение Claude, справа профили Claude Code в терминале, посередине профили Chrome с расширением Claude in Chrome по компьютерам. Линия от сессии к браузеру значит, что новые сессии сразу откроют этот браузер
+Слева приложение Claude, справа профили Claude Code в терминале, посередине профили Chrome по компьютерам. Линия от сессии к браузеру значит, что новые сессии сразу откроют этот браузер
 
 - чтобы подключить, протяни линию от кружка сессии к браузеру или нажми на сессию, а потом на браузер
 - после выбора сессии подсвечены браузеры, где расширение вошло в тот же аккаунт Claude. У остальных видна причина, а по клику тулза подскажет, что сделать, и предложит открыть профиль
@@ -55,6 +55,27 @@
 
 ## Установка
 
+1. Скачай [Claude-Switchboard.dmg](https://github.com/nikit34/claude-switchboard/releases/latest/download/Claude-Switchboard.dmg), открой его и перетащи Claude Switchboard в папку «Программы»
+2. Приложение подписано без сертификата Apple, поэтому первый запуск macOS остановит. Открой «Системные настройки», раздел «Конфиденциальность и безопасность», и внизу нажми «Все равно открыть»
+3. Если на Mac нет Python 3.9 или новее, приложение предложит поставить инструменты командной строки Apple, Python входит в них. Подойдет и Python из Homebrew или с python.org
+
+Образ один для Mac на Apple Silicon и Intel, нужна macOS 13 или новее. Вместо второго шага можно снять карантин командой
+
+```bash
+xattr -dr com.apple.quarantine "/Applications/Claude Switchboard.app"
+```
+
+Настраивать ничего не нужно. Приложение само находит профили Chrome, Chromium, Brave, Edge, Arc и Vivaldi и профили Claude, то есть приложение Claude, `~/.claude.json`, папки `~/.claude/accounts/*`, папки `~/.claude*` и `~/.config/claude*` с `.claude.json` и папки из `CLAUDE_CONFIG_DIR` в файлах оболочки и у запущенных `claude`. Список собирается заново при каждом открытии окна и по кнопке «Обновить». Профили без расширения тоже видны, по клику окно откроет страницу расширения в нужном профиле
+
+Команда для терминала лежит внутри приложения
+
+```bash
+ln -s "/Applications/Claude Switchboard.app/Contents/Resources/switchboard" ~/.local/bin/switchboard
+```
+
+<details>
+<summary><b>Сборка из исходников</b></summary>
+
 ```bash
 git clone https://github.com/nikit34/claude-switchboard.git ~/claude-switchboard
 ```
@@ -63,13 +84,9 @@ git clone https://github.com/nikit34/claude-switchboard.git ~/claude-switchboard
 ~/claude-switchboard/macos/build.sh --install
 ```
 
-Приложение собирается Swift из Xcode или Command Line Tools и ложится в `~/Applications`, его находит Spotlight. Скрипт `switchboard` копируется внутрь приложения, поэтому после обновления репозитория приложение надо пересобрать той же командой
+Приложение собирается Swift из Xcode или Command Line Tools и ложится в `~/Applications`, его находит Spotlight. Скрипт `switchboard` копируется внутрь приложения, поэтому после обновления репозитория приложение надо пересобрать той же командой. `build.sh --dmg` собирает образ для обеих архитектур в `dist/Claude-Switchboard.dmg`
 
-Команда для терминала
-
-```bash
-ln -s ~/claude-switchboard/switchboard ~/.local/bin/switchboard
-```
+</details>
 
 Для вкладки браузеров нужен Python 3.9+, для моста Python 3.11+, Claude Code с обменом сообщениями между сессиями и Codex CLI с командой `codex queue`
 
@@ -209,7 +226,7 @@ printf '%s\n' 'Подтверди, пожалуйста, что сообщени
 <summary><b>Переменные окружения</b></summary>
 
 - `SWITCHBOARD_HOME` задает папку с hosts.json, кэшем и бэкапами, по умолчанию `~/.config/claude-switchboard`. Папка `~/.config/claude-chrome` от прежней версии переносится туда при первом запуске
-- если задана `CLAUDE_CONFIG_DIR`, в список конфигов добавляется `$CLAUDE_CONFIG_DIR/.claude.json` под именем `env`
+- если задана `CLAUDE_CONFIG_DIR`, в список конфигов добавляется `$CLAUDE_CONFIG_DIR/.claude.json` под именем `env`. Другие папки с `.claude.json` и аккаунтом Claude тулза находит сама и называет по имени папки
 - `SWITCHBOARD_BRIDGE` выбирает службу моста по ее Label, если в `~/Library/LaunchAgents` их несколько
 - `SWITCHBOARD_LAUNCH_AGENTS` задает другую папку со службами вместо `~/Library/LaunchAgents`
 
