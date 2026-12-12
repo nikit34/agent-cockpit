@@ -1112,32 +1112,40 @@ def cmd_hosts(args):
     return 0
 
 
-SESSION_TITLES = {
-    "code": ("Claude Code", "Code в приложении Claude и claude в терминале"),
-    "desktop": ("Чат Claude", "чат и Cowork в приложении Claude"),
+REASONS = {
+    "never": ("расширение здесь еще не подключалось", "Открой профиль и войди в расширении Claude in Chrome%s"),
+    "disabled": ("расширение здесь выключено", "Включи Claude in Chrome на странице расширений в этом профиле"),
+    "login": ("в расширении нужно заново войти", "Открой профиль и заново войди в расширении Claude in Chrome%s"),
+    "other": ("расширение вошло в другой аккаунт Claude", "Открой профиль, выйди в расширении Claude in Chrome и войди%s"),
 }
 RECENTLY_OPENED = {}
 
 
-def session_title(cfg):
-    if cfg["name"] in SESSION_TITLES:
-        return SESSION_TITLES[cfg["name"]]
-    path = cfg["path"].replace(os.path.expanduser("~"), "~", 1)
-    if cfg["name"] == "env":
-        return ("CLAUDE_CONFIG_DIR", path)
-    return (cfg["name"], cfg.get("email") or path)
-
-
-def unusable_reason(cfg, rec):
+def unusable_code(cfg, rec):
     if not rec.get("device_id"):
-        return "расширение еще ни разу не подключалось"
+        return "never"
     if not rec.get("enabled", True):
-        return "расширение выключено"
+        return "disabled"
     if rec.get("auth_problem") or not rec.get("account_uuid"):
-        return "в расширении нужно заново войти в Claude"
+        return "login"
     if account_mismatch(cfg, rec):
-        return "расширение вошло в другой аккаунт Claude"
+        return "other"
     return None
+
+
+def reason_hint(code, email):
+    reason, hint = REASONS[code]
+    if "%s" in hint:
+        hint = hint % (" как " + email if email else "")
+    return reason, hint
+
+
+def can_open(rec, host):
+    try:
+        open_command(rec, host, None)
+        return True
+    except UserError:
+        return False
 
 
 def profile_title(rec):
@@ -1147,82 +1155,121 @@ def profile_title(rec):
     return title
 
 
-def profile_item(rec):
-    title = profile_title(rec)
-    mail = rec.get("google_user") or ""
-    return {
-        "key": rec_key(rec),
-        "label": title,
-        "sub": mail if mail and mail != title else "",
-        "group": "Этот компьютер" if rec.get("local") else rec["host"],
-        "place": "" if rec.get("local") else "на %s" % rec["host"],
-    }
+def place_of(rec):
+    return "" if rec.get("local") else "на %s" % rec["host"]
 
 
 def is_open(rec):
     return bool(rec.get("open")) or time.time() - RECENTLY_OPENED.get(rec_key(rec), 0) < 180
 
 
+def browser_view(rec, host):
+    title = profile_title(rec)
+    mail = rec.get("google_user") or ""
+    letters = [ch for ch in title if ch.isalnum()]
+    base = unusable_code({}, rec)
+    return {
+        "key": rec_key(rec),
+        "host": rec["host"],
+        "place": place_of(rec),
+        "label": title,
+        "sub": mail if mail and mail != title else "",
+        "initial": (letters[0] if letters else "?").upper(),
+        "tone": sum(ord(ch) for ch in rec_key(rec)) % 6,
+        "open": is_open(rec),
+        "openable": can_open(rec, host),
+        "problem": REASONS[base][0] if base else None,
+    }
+
+
+def session_node(cfg, records, tree_email):
+    if cfg["name"] == "code":
+        tree, title, sub = "app", "Code", "вкладка Code, а еще claude в терминале без профиля"
+    elif cfg["name"] == "desktop":
+        tree, title, sub = "app", "Чат и Cowork", ""
+    elif cfg["name"] == "env":
+        tree, title, sub = "terminal", "CLAUDE_CONFIG_DIR", cfg["path"].replace(os.path.expanduser("~"), "~", 1)
+    else:
+        tree, title, sub = "terminal", cfg["name"], ""
+    email = cfg.get("email")
+    node = {
+        "id": cfg["name"],
+        "tree": tree,
+        "title": title,
+        "sub": sub,
+        "email": email if tree == "terminal" or email != tree_email else None,
+        "account": email,
+        "current": None,
+        "state": None,
+        "problem": None,
+        "blocked": {},
+    }
+    for r in records:
+        code = unusable_code(cfg, r)
+        if code:
+            reason, hint = reason_hint(code, email)
+            node["blocked"][rec_key(r)] = {"reason": reason, "hint": hint}
+    if cfg.get("paired_id"):
+        found = find_by_device(records, cfg["paired_id"])
+        if not found:
+            node["state"] = "missing"
+            node["problem"] = "Был подключен к \"%s\", такого профиля больше нет" % (cfg.get("paired_name") or short(cfg["paired_id"]))
+        else:
+            rec = found[0]
+            node["current"] = rec_key(rec)
+            code = unusable_code(cfg, rec)
+            if code:
+                node["state"] = "bad"
+                node["problem"] = "Не работает, потому что %s" % REASONS[code][0]
+            elif not is_open(rec):
+                node["state"] = "closed"
+                node["problem"] = "Профиль закрыт, сессия его не увидит"
+            else:
+                node["state"] = "ok"
+    return node
+
+
 def ui_state(offline):
     hosts, result, records, configs, labels = load_world(offline=offline)
-    host_list = []
+    host_map = {h["name"]: h for h in hosts}
+    computers = []
     for h in hosts:
         data = result.get(h["name"])
         if data is None:
             continue
-        host_list.append({
+        computers.append({
             "name": h["name"],
-            "stale": bool(data.get("stale")),
-            "error": data.get("error"),
-            "scanned_at": data.get("scanned_at"),
+            "title": "Этот компьютер" if data.get("local") else h["name"],
+            "sub": data.get("computer") or "",
+            "down": bool(data.get("stale") and data.get("error")),
+            "browsers": [browser_view(r, h) for r in records if r["host"] == h["name"]],
         })
+    code_cfg = next((c for c in configs if c["name"] == "code"), None)
+    app_email = (code_cfg or {}).get("email") or next((c.get("email") for c in configs if c["name"] == "desktop"), None)
+    nodes = [session_node(c, records, app_email) for c in configs]
     order = {"code": 0, "desktop": 1}
-    sessions = []
-    for cfg in sorted(configs, key=lambda c: order.get(c["name"], 2)):
-        title, sub = session_title(cfg)
-        options, hidden = [], []
-        for r in records:
-            item = profile_item(r)
-            reason = unusable_reason(cfg, r)
-            if reason:
-                item["reason"] = reason
-                hidden.append(item)
-            else:
-                options.append(item)
-        current = None
-        if cfg.get("paired_id"):
-            found = find_by_device(records, cfg["paired_id"])
-            if found:
-                rec = found[0]
-                reason = unusable_reason(cfg, rec)
-                current = dict(profile_item(rec), usable=reason is None, problem=reason, closed=not is_open(rec))
-            else:
-                current = {"key": None, "label": cfg.get("paired_name") or short(cfg["paired_id"]), "usable": False,
-                           "problem": "этого профиля нет ни на одном компьютере из списка", "closed": False}
-        empty = None
-        if not options:
-            empty = "Подходящих профилей нет. Войди в расширение Claude in Chrome%s в нужном профиле Chrome" % (
-                " под " + cfg["email"] if cfg.get("email") else "")
-        sessions.append({
-            "name": cfg["name"],
-            "title": title,
-            "sub": sub,
-            "current": current,
-            "options": options,
-            "hidden": hidden,
-            "empty_hint": empty,
-        })
-    return {"mode": "cache" if offline else "live", "generated_at": int(time.time()), "hosts": host_list, "sessions": sessions}
+    nodes.sort(key=lambda n: (n["tree"] != "app", order.get(n["id"], 2)))
+    return {
+        "mode": "cache" if offline else "live",
+        "generated_at": int(time.time()),
+        "trees": [
+            {"id": "app", "title": "Приложение Claude", "email": app_email,
+             "sessions": [n for n in nodes if n["tree"] == "app"]},
+            {"id": "terminal", "title": "Claude в терминале", "email": None,
+             "sessions": [n for n in nodes if n["tree"] == "terminal"]},
+        ],
+        "computers": computers,
+    }
 
 
 def ui_find(records, key):
     for r in records:
         if rec_key(r) == key:
             return r
-    raise UserError("Профиль не найден, обнови страницу")
+    raise UserError("Браузер не найден, обнови страницу")
 
 
-def ui_session(configs, name):
+def ui_config(configs, name):
     for c in configs:
         if c["name"] == name:
             return c
@@ -1240,44 +1287,41 @@ def open_for_ui(rec, hosts):
 
 def api_attach(body):
     hosts, result, records, configs, labels = load_world()
-    cfg = ui_session(configs, body.get("session"))
-    title = session_title(cfg)[0]
+    cfg = ui_config(configs, body.get("session"))
     key = body.get("profile")
     if not key:
         res = do_unpin([cfg])[0]
         if not res["ok"]:
             raise UserError(res["message"])
-        return {"message": "%s: профиль не выбран, новая сессия спросит, какой взять" % title}
+        return {"message": "Отключил, новые сессии будут спрашивать, какой браузер взять"}
     rec = ui_find(records, key)
-    reason = unusable_reason(cfg, rec)
-    if reason:
-        raise UserError("Этот профиль не подойдет, потому что %s" % reason)
+    code = unusable_code(cfg, rec)
+    if code:
+        raise UserError("Этот браузер не подойдет, потому что %s. %s" % reason_hint(code, cfg.get("email")))
     res = do_pin(rec, [cfg], labels)[0]
     if not res["ok"]:
         raise UserError(res["message"])
-    item = profile_item(rec)
-    message = "%s теперь работает в профиле \"%s\"%s" % (title, item["label"], " " + item["place"] if item["place"] else "")
+    place = place_of(rec)
+    message = "Подключил к \"%s\"%s, новые сессии сразу откроют его" % (profile_title(rec), " " + place if place else "")
     warn = False
     if not is_open(rec):
         opened, error = open_for_ui(rec, hosts)
         if opened:
-            message += ". Открыл этот профиль, расширение подключится через несколько секунд"
+            message += ". Профиль был закрыт, я его открыл"
         else:
             warn = True
             message += ". Профиль закрыт, а открыть его не вышло, потому что %s" % (error[:1].lower() + error[1:])
-    return {"message": message, "warn": warn}
+    return {"message": message, "warn": warn, "device_id": rec["device_id"], "label": profile_title(rec)}
 
 
 def api_open(body):
     hosts, result, records, configs, labels = load_world()
-    cfg = ui_session(configs, body.get("session"))
-    found = find_by_device(records, cfg.get("paired_id") or "")
-    if not cfg.get("paired_id") or not found:
-        raise UserError("У этой сессии нет профиля, обнови страницу")
-    opened, error = open_for_ui(found[0], hosts)
+    rec = ui_find(records, body.get("profile"))
+    opened, error = open_for_ui(rec, hosts)
     if not opened:
         raise UserError(error)
-    return {"message": "Открыл профиль \"%s\", расширение подключится через несколько секунд" % profile_title(found[0])}
+    place = place_of(rec)
+    return {"message": "Открыл профиль \"%s\"%s" % (profile_title(rec), " " + place if place else "")}
 
 
 UI_ACTIONS = {
@@ -1473,21 +1517,21 @@ UI_HTML = r"""<!doctype html>
 <title>Claude in Chrome</title>
 <style nonce="{{NONCE}}">
 :root {
-  --bg: #f5f5f2; --card: #ffffff; --text: #1c1c1a; --muted: #6d6c66; --line: #e4e3dd;
-  --accent: #2d6ad6; --warn: #9a5800; --err: #b0281f;
-  --shadow: 0 1px 2px rgba(0,0,0,.04), 0 2px 8px rgba(0,0,0,.04);
+  --bg: #f5f5f2; --card: #ffffff; --node: #fafaf7; --text: #1c1c1a; --muted: #6d6c66; --line: #e2e1db; --tree: #cfcec7;
+  --accent: #2d6ad6; --accent-weak: #e6eefc; --ok: #1d8a52; --warn: #b26a00; --err: #c0392b;
+  --shadow: 0 1px 2px rgba(0,0,0,.04), 0 2px 10px rgba(0,0,0,.05);
   --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
 }
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #151514; --card: #1e1e1c; --text: #ecebe5; --muted: #a2a19a; --line: #32322e;
-    --accent: #7ea8ff; --warn: #f1b65a; --err: #ff8f85; --shadow: none;
+    --bg: #151514; --card: #1e1e1c; --node: #252522; --text: #ecebe5; --muted: #a2a19a; --line: #34342f; --tree: #4a4a44;
+    --accent: #7ea8ff; --accent-weak: #1d2940; --ok: #5fcf92; --warn: #f1b65a; --err: #ff8f85; --shadow: none;
   }
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-main { max-width: 780px; margin: 0 auto; padding: 44px 24px 64px; }
-.top { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 20px; }
+main { max-width: 1320px; margin: 0 auto; padding: 30px 28px 56px; }
+.top { display: flex; align-items: flex-end; gap: 16px; margin-bottom: 16px; }
 .top h1 { font-size: 22px; margin: 0 0 4px; font-weight: 650; letter-spacing: -.015em; }
 .top p { margin: 0; color: var(--muted); }
 .grow { flex: 1; }
@@ -1495,37 +1539,82 @@ main { max-width: 780px; margin: 0 auto; padding: 44px 24px 64px; }
 .spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin .8s linear infinite; display: none; }
 .busy .spinner { display: inline-block; }
 @keyframes spin { to { transform: rotate(360deg); } }
-.list { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); }
-.list:empty { display: none; }
-.item { display: grid; grid-template-columns: 230px 1fr; gap: 6px 20px; padding: 16px 18px; border-top: 1px solid var(--line); align-items: start; }
-.item:first-child { border-top: 0; }
-.who { padding-top: 6px; min-width: 0; }
-.who b { display: block; font-size: 15px; font-weight: 600; }
-.who span { display: block; color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
-.pick { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
-select { width: 100%; font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; }
-select:focus-visible { outline: 2px solid var(--accent); outline-offset: -1px; }
-select:disabled { opacity: .6; }
-.note { font-size: 13px; color: var(--muted); }
-.note.err { color: var(--err); }
-.note.warn { color: var(--warn); display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 7px; padding: 3px 10px; cursor: pointer; }
+.hint { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; background: var(--card); border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; margin-bottom: 22px; min-height: 48px; }
+.hint.active { border-color: var(--accent); background: var(--accent-weak); }
+button { font: inherit; font-size: 13px; border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 8px; padding: 4px 11px; cursor: pointer; white-space: nowrap; }
 button:hover:not(:disabled) { border-color: var(--muted); }
 button:disabled { opacity: .5; cursor: default; }
-details { font-size: 12.5px; color: var(--muted); }
-summary { cursor: pointer; width: fit-content; }
-details ul { margin: 6px 0 0; padding-left: 18px; }
-details li { margin: 2px 0; }
-.foot { margin: 16px 2px 0; color: var(--muted); font-size: 12.5px; }
+.board { position: relative; display: grid; grid-template-columns: minmax(230px, 1fr) minmax(300px, 1.15fr) minmax(230px, 1fr); gap: 84px; align-items: start; }
+.board.dragging { cursor: crosshair; user-select: none; }
+svg.wires { position: absolute; left: 0; top: 0; pointer-events: none; overflow: visible; z-index: 3; }
+svg.wires .wire { fill: none; stroke-width: 2.25; pointer-events: stroke; cursor: pointer; transition: opacity .15s; }
+svg.wires .end { stroke: none; }
+.wire.ok { stroke: var(--accent); } .end.ok { fill: var(--accent); }
+.wire.closed { stroke: var(--warn); stroke-dasharray: 7 5; } .end.closed { fill: var(--warn); }
+.wire.bad { stroke: var(--err); stroke-dasharray: 7 5; } .end.bad { fill: var(--err); }
+.dim { opacity: .18; }
+#temp { fill: none; stroke: var(--accent); stroke-width: 2.25; stroke-dasharray: 4 4; }
+.col { display: flex; flex-direction: column; gap: 14px; position: relative; z-index: 2; min-width: 0; }
+.colhead { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; margin: 0 4px -4px; }
+.colhead.right { text-align: right; }
+.tree, .pc { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 14px 14px 16px; }
+.tree h3, .pc h3 { margin: 0; font-size: 15px; font-weight: 650; }
+.acct, .pch .sub { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.kids { margin: 12px 0 0 10px; padding-left: 18px; border-left: 2px solid var(--tree); display: flex; flex-direction: column; gap: 10px; }
+.terminal .kids { margin: 12px 10px 0 0; padding: 0 18px 0 0; border-left: 0; border-right: 2px solid var(--tree); }
+.terminal h3, .terminal .acct { text-align: right; }
+.sess { position: relative; background: var(--node); border: 1px solid var(--line); border-radius: 11px; padding: 10px 12px; cursor: pointer; outline: none; }
+.sess::before { content: ""; position: absolute; top: 50%; left: -20px; width: 18px; border-top: 2px solid var(--tree); }
+.terminal .sess::before { left: auto; right: -20px; }
+.sess:hover { border-color: var(--muted); }
+.sess:focus-visible { box-shadow: 0 0 0 3px var(--accent-weak); }
+.sess.sel { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
+.sess b { display: block; font-size: 14px; font-weight: 600; }
+.sess .sub { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.sess .link { font-size: 12.5px; margin-top: 6px; color: var(--muted); }
+.sess .link .to { color: var(--text); font-weight: 550; }
+.sess .prob { font-size: 12.5px; margin-top: 6px; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.prob.warn { color: var(--warn); } .prob.bad { color: var(--err); }
+.prob button { font-size: 12px; padding: 2px 9px; }
+.port { position: absolute; top: 50%; right: -9px; width: 16px; height: 16px; margin-top: -8px; border-radius: 50%; background: var(--card); border: 2px solid var(--accent); cursor: crosshair; touch-action: none; z-index: 4; }
+.port:hover, .sess.sel .port { background: var(--accent); }
+.terminal .port { right: auto; left: -9px; }
+.pch { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.down { font-size: 12px; color: var(--warn); }
+.brs { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+.br { position: relative; display: flex; align-items: center; gap: 10px; background: var(--node); border: 1px solid var(--line); border-radius: 11px; padding: 8px 10px; outline: none; transition: opacity .15s; }
+.br .t { min-width: 0; flex: 1; display: flex; flex-direction: column; }
+.br b { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.br .sub { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.br .why { color: var(--muted); font-size: 12px; }
+.br .why:empty { display: none; }
+.av { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; font-weight: 650; font-size: 13px; color: #fff; flex: none; }
+.t0 { background: #3f7fd9; } .t1 { background: #2f9e6e; } .t2 { background: #c46b2b; }
+.t3 { background: #8a5cc9; } .t4 { background: #c2477a; } .t5 { background: #5f7d8c; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: var(--tree); flex: none; }
+.dot.on { background: var(--ok); }
+.picking .br.can { border-color: var(--accent); cursor: pointer; }
+.picking .br.can:hover, .br.hover { box-shadow: 0 0 0 3px var(--accent-weak); border-color: var(--accent); }
+.picking .br.cannot { opacity: .42; cursor: pointer; }
+.picking .br.cannot .why { color: var(--err); }
+.br.cur { background: var(--accent-weak); }
+.empty { color: var(--muted); font-size: 13px; }
+.legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 26px; color: var(--muted); font-size: 12.5px; align-items: center; }
+.legend i { display: inline-block; width: 26px; vertical-align: middle; margin-right: 6px; border-top: 2.25px solid var(--accent); }
+.legend i.closed { border-top: 2.25px dashed var(--warn); }
+.legend i.bad { border-top: 2.25px dashed var(--err); }
+.legend .dotl { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--ok); margin-right: 6px; }
+.foot { margin-top: 10px; color: var(--muted); font-size: 12.5px; }
 .foot code { font-family: var(--mono); font-size: 12px; }
-.toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 10; max-width: 440px; }
-.toast { background: var(--card); border: 1px solid var(--line); border-left: 4px solid #1d7448; border-radius: 10px; padding: 10px 14px; box-shadow: 0 6px 24px rgba(0,0,0,.12); font-size: 13px; }
+.toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 10; max-width: 460px; }
+.toast { display: flex; gap: 12px; align-items: center; background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--ok); border-radius: 10px; padding: 10px 14px; box-shadow: 0 6px 24px rgba(0,0,0,.14); font-size: 13px; }
 .toast.warn { border-left-color: var(--warn); }
 .toast.err { border-left-color: var(--err); }
-@media (max-width: 640px) {
-  .item { grid-template-columns: 1fr; }
-  .who { padding-top: 0; }
-  .top { flex-direction: column; align-items: flex-start; }
+@media (max-width: 980px) {
+  .board { grid-template-columns: 1fr; gap: 18px; }
+  svg.wires, .port, .sess::before { display: none; }
+  .kids, .terminal .kids { margin: 12px 0 0; padding: 0; border: 0; }
+  .terminal h3, .terminal .acct { text-align: left; }
 }
 </style>
 </head>
@@ -1534,13 +1623,25 @@ details li { margin: 2px 0; }
   <div class="top">
     <div>
       <h1>Claude in Chrome</h1>
-      <p>Выбери, в каком профиле Chrome работает каждая сессия Claude</p>
+      <p>Какая сессия Claude в каком браузере работает</p>
     </div>
     <div class="grow"></div>
     <div class="status" id="status"><span class="spinner"></span><span id="status-text">Загружаю</span></div>
   </div>
-  <div class="list" id="sessions"></div>
-  <p class="foot">В списке только профили, где расширение вошло в тот же аккаунт Claude, что и сессия. Выбор действует на новые сессии, уже открытые подхватят его после перезапуска. Подробности в терминале: <code>claude-chrome status</code></p>
+  <div class="hint" id="hint"></div>
+  <div class="board" id="board">
+    <svg class="wires" id="wires" aria-hidden="true"></svg>
+    <div class="col" id="col-app"></div>
+    <div class="col" id="col-br"></div>
+    <div class="col" id="col-term"></div>
+  </div>
+  <div class="legend">
+    <span><i></i>подключено</span>
+    <span><i class="closed"></i>профиль закрыт</span>
+    <span><i class="bad"></i>не работает</span>
+    <span><span class="dotl"></span>профиль Chrome открыт</span>
+  </div>
+  <p class="foot">Подключение действует на новые сессии. Подробности в терминале: <code>claude-chrome status</code></p>
 </main>
 <div class="toasts" id="toasts"></div>
 <script nonce="{{NONCE}}">
@@ -1550,17 +1651,16 @@ let loading = false;
 let acting = false;
 let lastLive = 0;
 let liveAt = 0;
+let selected = null;
+let notice = null;
+let phrase = "";
+let drag = null;
+let suppressClick = false;
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
-
-function plural(n, one, few, many) {
-  const m10 = n % 10, m100 = n % 100;
-  if (m10 === 1 && m100 !== 11) return one;
-  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
-  return many;
-}
+const board = $("board");
 
 async function api(path, body) {
   const opts = {headers: {"X-Claude-Chrome": "1"}};
@@ -1584,13 +1684,176 @@ function setStatus(text, spin) {
 function statusText() {
   if (!state) return "";
   let text = liveAt ? "Обновлено в " + fmtTime(liveAt) : "";
-  const down = state.hosts.filter((h) => h.stale && h.error).map((h) => h.name);
+  const down = state.computers.filter((c) => c.down).map((c) => c.name);
   if (down.length) text += (text ? ", " : "") + "недоступно: " + down.join(", ");
   return text;
 }
 
+function allSessions() {
+  return state ? state.trees.flatMap((t) => t.sessions) : [];
+}
+
+function sessionById(id) {
+  return allSessions().find((s) => s.id === id) || null;
+}
+
+function treeOf(id) {
+  return state.trees.find((t) => t.sessions.some((s) => s.id === id));
+}
+
+function browserByKey(key) {
+  for (const c of state.computers) for (const b of c.browsers) if (b.key === key) return b;
+  return null;
+}
+
+function sessHtml(s) {
+  const cur = s.current ? browserByKey(s.current) : null;
+  let link;
+  if (cur) link = 'Браузер: <span class="to">' + esc(cur.label) + "</span>" + (cur.place ? " " + esc(cur.place) : "");
+  else if (s.state === "missing") link = "";
+  else link = "Не подключена, новая сессия спросит";
+  let prob = "";
+  if (s.problem) {
+    const cls = s.state === "closed" ? "warn" : "bad";
+    const btn = s.state === "closed" && cur && cur.openable ? '<button data-open="' + esc(cur.key) + '">Открыть</button>' : "";
+    prob = '<div class="prob ' + cls + '"><span>' + esc(s.problem) + "</span>" + btn + "</div>";
+  }
+  return '<div class="sess" data-session="' + esc(s.id) + '" tabindex="0" role="button" aria-pressed="false">' +
+    '<span class="port" data-port="' + esc(s.id) + '" title="Потяни к браузеру"></span>' +
+    "<b>" + esc(s.title) + "</b>" +
+    (s.email ? '<div class="sub">' + esc(s.email) + "</div>" : "") +
+    (s.sub ? '<div class="sub">' + esc(s.sub) + "</div>" : "") +
+    (link ? '<div class="link">' + link + "</div>" : "") + prob + "</div>";
+}
+
+function treeHtml(t) {
+  const acct = t.email ? t.email : "у каждого профиля свой вход в Claude";
+  const kids = t.sessions.length ? t.sessions.map(sessHtml).join("") : '<div class="empty">Профилей в ~/.claude/accounts нет</div>';
+  return '<div class="tree ' + esc(t.id) + '"><h3>' + esc(t.title) + '</h3><div class="acct">' + esc(acct) + '</div><div class="kids">' + kids + "</div></div>";
+}
+
+function brHtml(b) {
+  return '<div class="br" data-key="' + esc(b.key) + '" tabindex="0" role="button">' +
+    '<span class="av t' + b.tone + '">' + esc(b.initial) + "</span>" +
+    '<span class="t"><b>' + esc(b.label) + "</b>" + (b.sub ? '<span class="sub">' + esc(b.sub) + "</span>" : "") +
+    '<span class="why">' + esc(b.problem || "") + "</span></span>" +
+    '<span class="dot' + (b.open ? " on" : "") + '" title="' + (b.open ? "Профиль открыт" : "Профиль закрыт") + '"></span></div>';
+}
+
+function pcHtml(c) {
+  const brs = c.browsers.length ? c.browsers.map(brHtml).join("") : '<div class="empty">Расширения Claude in Chrome здесь нет</div>';
+  return '<div class="pc"><div class="pch"><h3>' + esc(c.title) + '</h3><span class="sub">' + esc(c.sub) + "</span>" +
+    (c.down ? '<span class="down">сейчас недоступен, показан прошлый скан</span>' : "") + '</div><div class="brs">' + brs + "</div></div>";
+}
+
+function render() {
+  const app = state.trees.find((t) => t.id === "app");
+  const term = state.trees.find((t) => t.id === "terminal");
+  $("col-app").innerHTML = '<div class="colhead">Сессии</div>' + treeHtml(app);
+  $("col-br").innerHTML = '<div class="colhead">Браузеры Chrome</div>' + (state.computers.length ? state.computers.map(pcHtml).join("") : '<div class="empty">Профилей Chrome с расширением не нашлось</div>');
+  $("col-term").innerHTML = '<div class="colhead right">Сессии</div>' + treeHtml(term);
+  if (selected && !sessionById(selected)) selected = null;
+  applySelection();
+  requestAnimationFrame(drawLines);
+}
+
+function renderHint() {
+  const h = $("hint");
+  if (selected) {
+    const s = sessionById(selected);
+    let html = "<span>Куда подключить <b>" + esc(s.title) + "</b>? Подходят браузеры, где расширение вошло как " + esc(s.account || "тот же аккаунт Claude") + '</span><span class="grow"></span>';
+    if (s.current || s.state === "missing") html += '<button data-unpin="' + esc(s.id) + '">Отключить</button>';
+    html += "<button data-cancel>Отмена</button>";
+    h.className = "hint active";
+    h.innerHTML = html;
+  } else if (notice) {
+    h.className = "hint";
+    h.innerHTML = notice;
+  } else {
+    h.className = "hint";
+    h.innerHTML = "<span>Нажми на сессию, а потом на браузер, или протяни линию от кружка сессии к браузеру</span>";
+  }
+}
+
+function applySelection() {
+  const s = selected ? sessionById(selected) : null;
+  board.classList.toggle("picking", Boolean(s));
+  document.querySelectorAll(".sess").forEach((el) => {
+    const on = el.dataset.session === selected;
+    el.classList.toggle("sel", on);
+    el.setAttribute("aria-pressed", on ? "true" : "false");
+  });
+  document.querySelectorAll(".br").forEach((el) => {
+    const key = el.dataset.key;
+    const b = browserByKey(key);
+    const blocked = s ? s.blocked[key] : null;
+    el.classList.toggle("can", Boolean(s && !blocked));
+    el.classList.toggle("cannot", Boolean(s && blocked));
+    el.classList.toggle("cur", Boolean(s && s.current === key));
+    el.querySelector(".why").textContent = blocked ? blocked.reason : (b && b.problem) || "";
+  });
+  document.querySelectorAll("#wires [data-session]").forEach((p) => p.classList.toggle("dim", Boolean(s) && p.dataset.session !== selected));
+  renderHint();
+}
+
+function curve(x1, y1, x2, y2, dir) {
+  const c = Math.max(40, Math.abs(x2 - x1) / 2);
+  return "M" + x1 + " " + y1 + " C" + (x1 + dir * c) + " " + y1 + " " + (x2 - dir * c) + " " + y2 + " " + x2 + " " + y2;
+}
+
+function portPoint(id) {
+  const port = board.querySelector('.port[data-port="' + CSS.escape(id) + '"]');
+  if (!port) return null;
+  const r = port.getBoundingClientRect();
+  const br = board.getBoundingClientRect();
+  return {x: r.left + r.width / 2 - br.left, y: r.top + r.height / 2 - br.top};
+}
+
+function drawLines() {
+  const svg = $("wires");
+  if (!state || getComputedStyle(svg).display === "none") return;
+  const br = board.getBoundingClientRect();
+  svg.setAttribute("width", br.width);
+  svg.setAttribute("height", br.height);
+  let out = "";
+  for (const t of state.trees) {
+    const dir = t.id === "app" ? 1 : -1;
+    for (const s of t.sessions) {
+      if (!s.current) continue;
+      const p = portPoint(s.id);
+      const node = board.querySelector('.br[data-key="' + CSS.escape(s.current) + '"]');
+      if (!p || !node) continue;
+      const n = node.getBoundingClientRect();
+      const x2 = (dir > 0 ? n.left : n.right) - br.left;
+      const y2 = n.top + n.height / 2 - br.top;
+      const cls = s.state === "ok" ? "ok" : s.state === "closed" ? "closed" : "bad";
+      const dim = selected && selected !== s.id ? " dim" : "";
+      out += '<path class="wire ' + cls + dim + '" data-session="' + esc(s.id) + '" d="' + curve(p.x, p.y, x2, y2, dir) + '"></path>';
+      out += '<circle class="end ' + cls + dim + '" data-session="' + esc(s.id) + '" cx="' + x2 + '" cy="' + y2 + '" r="4"></circle>';
+    }
+  }
+  out += '<path id="temp" d=""></path>';
+  svg.innerHTML = out;
+}
+
+function toast(text, kind, action) {
+  const el = document.createElement("div");
+  el.className = "toast" + (kind ? " " + kind : "");
+  const span = document.createElement("span");
+  span.textContent = text;
+  el.appendChild(span);
+  if (action) {
+    const b = document.createElement("button");
+    b.textContent = action.label;
+    b.addEventListener("click", () => { el.remove(); action.run(); });
+    el.appendChild(b);
+  }
+  $("toasts").appendChild(el);
+  setTimeout(() => el.remove(), action ? 14000 : kind === "err" ? 9000 : 6000);
+}
+
 async function load(live) {
-  if (loading || acting) return;
+  if (loading || acting || drag) return;
   loading = true;
   if (live) setStatus("Проверяю компьютеры", true);
   try {
@@ -1605,75 +1868,19 @@ async function load(live) {
   }
 }
 
-function optionText(o) {
-  const name = o.place ? o.label + " " + o.place : o.label;
-  return o.sub ? name + " · " + o.sub : name;
-}
-
-function itemHtml(s) {
-  const cur = s.current;
-  const groups = new Map();
-  for (const o of s.options) {
-    if (!groups.has(o.group)) groups.set(o.group, []);
-    groups.get(o.group).push(o);
-  }
-  let opts = '<option value=""' + (cur ? "" : " selected") + ">Не выбран, сессия спросит</option>";
-  if (cur && !cur.usable) opts += '<option value="-" disabled selected>' + esc(cur.label) + " - не работает</option>";
-  for (const [group, items] of groups) {
-    opts += '<optgroup label="' + esc(group) + '">';
-    for (const o of items) {
-      const sel = cur && cur.usable && cur.key === o.key ? " selected" : "";
-      opts += '<option value="' + esc(o.key) + '"' + sel + ">" + esc(optionText(o)) + "</option>";
-    }
-    opts += "</optgroup>";
-  }
-  let notes = "";
-  if (cur && !cur.usable) {
-    notes += '<div class="note err">Не работает, потому что ' + esc(cur.problem) + ". Выбери другой профиль</div>";
-  } else if (cur && cur.closed) {
-    notes += '<div class="note warn"><span>Профиль закрыт, сессия его не увидит</span><button data-open="' + esc(s.name) + '">Открыть</button></div>';
-  }
-  if (!s.options.length && s.empty_hint) notes += '<div class="note">' + esc(s.empty_hint) + "</div>";
-  if (!s.options.length && s.hidden.length) {
-    const n = s.hidden.length;
-    notes += "<details><summary>Еще " + n + " " + plural(n, "профиль не подходит", "профиля не подходят", "профилей не подходят") + "</summary><ul>" +
-      s.hidden.map((h) => "<li>" + esc(h.label) + (h.place ? " " + esc(h.place) : "") + " - " + esc(h.reason) + "</li>").join("") +
-      "</ul></details>";
-  }
-  const locked = !s.options.length && !cur;
-  return '<div class="item">' +
-    '<div class="who"><b>' + esc(s.title) + "</b><span>" + esc(s.sub) + "</span></div>" +
-    '<div class="pick"><select data-session="' + esc(s.name) + '" aria-label="Профиль для ' + esc(s.title) + '"' + (locked ? " disabled" : "") + ">" + opts + "</select>" + notes + "</div>" +
-    "</div>";
-}
-
-function render() {
-  const open = new Set([...document.querySelectorAll("details[open]")].map((d) => d.dataset.for));
-  $("sessions").innerHTML = state.sessions.map(itemHtml).join("");
-  document.querySelectorAll(".item").forEach((el, i) => {
-    const d = el.querySelector("details");
-    if (d) {
-      d.dataset.for = state.sessions[i].name;
-      if (open.has(d.dataset.for)) d.open = true;
-    }
-  });
-}
-
-function toast(text, kind) {
-  const el = document.createElement("div");
-  el.className = "toast" + (kind ? " " + kind : "");
-  el.textContent = text;
-  $("toasts").appendChild(el);
-  setTimeout(() => el.remove(), kind === "err" ? 9000 : 6000);
-}
-
-async function act(path, body, control) {
+async function act(path, body, sess) {
+  if (acting) return;
   acting = true;
-  control.disabled = true;
   setStatus("Применяю", true);
   try {
     const r = await api(path, body);
     toast(r.message, r.warn ? "warn" : "");
+    if (sess && body.profile && r.device_id) {
+      phrase = "Переключись на браузер Chrome \"" + r.label + "\" через select_browser, deviceId " + r.device_id;
+      notice = "<span>Уже открытые сессии <b>" + esc(sess.title) + "</b> остались в прежнем браузере. Чтобы переключить такую сессию, отправь ей фразу</span>" +
+        '<span class="grow"></span><button data-copy>Скопировать фразу</button><button data-dismiss>Понятно</button>';
+    }
+    if (sess) selected = null;
   } catch (e) {
     toast(e.message, "err");
   } finally {
@@ -1682,21 +1889,101 @@ async function act(path, body, control) {
   await load(false);
 }
 
-$("sessions").addEventListener("change", (e) => {
-  const sel = e.target.closest("select[data-session]");
-  if (sel) act("/api/attach", {session: sel.dataset.session, profile: sel.value || null}, sel);
+function select(id) {
+  selected = id;
+  applySelection();
+}
+
+function pickBrowser(id, key) {
+  const s = sessionById(id);
+  if (!s) return;
+  const blocked = s.blocked[key];
+  if (blocked) {
+    const b = browserByKey(key);
+    const action = b && b.openable ? {label: "Открыть профиль", run: () => act("/api/open", {profile: key})} : null;
+    toast("Для " + s.title + " этот браузер не подойдет, потому что " + blocked.reason + ". " + blocked.hint, "warn", action);
+    return;
+  }
+  if (s.current === key && s.state === "ok") {
+    select(null);
+    return;
+  }
+  act("/api/attach", {session: id, profile: key}, s);
+}
+
+board.addEventListener("pointerdown", (e) => {
+  const port = e.target.closest(".port");
+  if (!port || !state) return;
+  e.preventDefault();
+  drag = {id: port.dataset.port, dir: port.closest(".tree").classList.contains("app") ? 1 : -1, moved: false};
+  port.setPointerCapture(e.pointerId);
+  board.classList.add("dragging");
+  select(drag.id);
 });
 
-$("sessions").addEventListener("click", (e) => {
-  const btn = e.target.closest("button[data-open]");
-  if (btn) act("/api/open", {session: btn.dataset.open}, btn);
+board.addEventListener("pointermove", (e) => {
+  if (!drag) return;
+  drag.moved = true;
+  const p = portPoint(drag.id);
+  const br = board.getBoundingClientRect();
+  const temp = $("temp");
+  if (p && temp) temp.setAttribute("d", curve(p.x, p.y, e.clientX - br.left, e.clientY - br.top, drag.dir));
+  const over = document.elementFromPoint(e.clientX, e.clientY);
+  const node = over && over.closest(".br");
+  document.querySelectorAll(".br.hover").forEach((el) => { if (el !== node) el.classList.remove("hover"); });
+  if (node) node.classList.add("hover");
 });
 
-window.addEventListener("focus", () => {
-  if (Date.now() - lastLive > 30000) load(true);
+board.addEventListener("pointerup", (e) => {
+  if (!drag) return;
+  const id = drag.id;
+  drag = null;
+  suppressClick = true;
+  board.classList.remove("dragging");
+  const temp = $("temp");
+  if (temp) temp.setAttribute("d", "");
+  document.querySelectorAll(".br.hover").forEach((el) => el.classList.remove("hover"));
+  const over = document.elementFromPoint(e.clientX, e.clientY);
+  const node = over && over.closest(".br");
+  if (node) pickBrowser(id, node.dataset.key);
 });
+
+board.addEventListener("click", (e) => {
+  if (suppressClick) { suppressClick = false; return; }
+  const open = e.target.closest("button[data-open]");
+  if (open) { act("/api/open", {profile: open.dataset.open}); return; }
+  const wire = e.target.closest("[data-session]");
+  if (wire && wire.closest("#wires")) { select(wire.dataset.session); return; }
+  const sess = e.target.closest(".sess");
+  if (sess) { select(selected === sess.dataset.session ? null : sess.dataset.session); return; }
+  const node = e.target.closest(".br");
+  if (node) { if (selected) pickBrowser(selected, node.dataset.key); return; }
+  select(null);
+});
+
+board.addEventListener("keydown", (e) => {
+  if (e.key !== "Enter" && e.key !== " ") return;
+  const sess = e.target.closest(".sess");
+  const node = e.target.closest(".br");
+  if (sess) { e.preventDefault(); select(selected === sess.dataset.session ? null : sess.dataset.session); }
+  else if (node && selected) { e.preventDefault(); pickBrowser(selected, node.dataset.key); }
+});
+
+$("hint").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn) return;
+  if (btn.hasAttribute("data-cancel")) select(null);
+  else if (btn.hasAttribute("data-unpin")) { const s = sessionById(btn.dataset.unpin); notice = null; act("/api/attach", {session: s.id, profile: null}, s); }
+  else if (btn.hasAttribute("data-copy")) navigator.clipboard.writeText(phrase).then(() => toast("Фраза скопирована, вставь ее в открытую сессию"), () => toast(phrase, "warn"));
+  else if (btn.hasAttribute("data-dismiss")) { notice = null; renderHint(); }
+});
+
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && selected) select(null); });
+new ResizeObserver(() => requestAnimationFrame(drawLines)).observe(board);
+window.addEventListener("focus", () => { if (Date.now() - lastLive > 30000) load(true); });
 
 (async () => {
+  renderHint();
   await load(false);
   await load(true);
 })();
