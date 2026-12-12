@@ -338,14 +338,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return Bundle.main.path(forResource: "switchboard", ofType: nil)
     }
 
+    func runQuiet(_ path: String, _ args: [String]) -> Int32? {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: path)
+        process.arguments = args
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return nil
+        }
+        let deadline = Date().addingTimeInterval(10)
+        while process.isRunning && Date() < deadline {
+            usleep(20000)
+        }
+        if process.isRunning {
+            process.terminate()
+            return nil
+        }
+        return process.terminationStatus
+    }
+
+    func pythonWorks(_ path: String) -> Bool {
+        guard FileManager.default.isExecutableFile(atPath: path) else { return false }
+        return runQuiet(path, ["-I", "-c", "import sys; sys.exit(0 if sys.version_info >= (3, 9) else 1)"]) == 0
+    }
+
+    func findPython() -> String? {
+        if let forced = ProcessInfo.processInfo.environment["SWITCHBOARD_PYTHON"], !forced.isEmpty {
+            return pythonWorks(forced) ? forced : nil
+        }
+        var candidates = [
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+        ]
+        if runQuiet("/usr/bin/xcode-select", ["-p"]) == 0 {
+            candidates.append("/usr/bin/python3")
+        }
+        return candidates.first { pythonWorks($0) }
+    }
+
+    func askForPython() {
+        let alert = NSAlert()
+        alert.messageText = "Нужен Python 3.9 или новее"
+        alert.informativeText = "Claude Switchboard работает на Python, а на этом Mac его нет. Проще всего поставить инструменты командной строки Apple, это займет несколько минут. Потом открой Claude Switchboard снова"
+        alert.addButton(withTitle: "Поставить")
+        alert.addButton(withTitle: "Закрыть")
+        NSApp.activate(ignoringOtherApps: true)
+        if alert.runModal() == .alertFirstButtonReturn {
+            let install = Process()
+            install.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+            install.arguments = ["--install"]
+            try? install.run()
+        }
+        NSApp.terminate(nil)
+    }
+
     func startServer() {
         guard let script = scriptPath() else {
             fatal("В приложении нет скрипта switchboard, пересобери его через macos/build.sh")
             return
         }
+        guard let python = findPython() else {
+            askForPython()
+            return
+        }
         let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/env")
-        process.arguments = ["python3", "-I", script, "ui", "--no-open", "--port", "0"]
+        process.executableURL = URL(fileURLWithPath: python)
+        process.arguments = ["-I", script, "ui", "--no-open", "--port", "0"]
         var env = ProcessInfo.processInfo.environment
         env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
         env.removeValue(forKey: "CLAUDE_CONFIG_DIR")
@@ -373,7 +436,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             try process.run()
             server = process
         } catch {
-            fatal("Не получилось запустить python3: \(error.localizedDescription)")
+            fatal("Не получилось запустить \(python): \(error.localizedDescription)")
         }
     }
 
