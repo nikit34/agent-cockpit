@@ -30,7 +30,8 @@ STORE_KEYS = (
     "loggedOut",
     "lastAuthFailureReason",
 )
-CONF_DIR = os.path.expanduser(os.environ.get("CLAUDE_CHROME_HOME", "~/.config/claude-chrome"))
+LEGACY_CONF_DIR = os.path.expanduser("~/.config/claude-chrome")
+CONF_DIR = os.path.expanduser(os.environ.get("SWITCHBOARD_HOME") or os.environ.get("CLAUDE_CHROME_HOME") or "~/.config/claude-switchboard")
 HOSTS_FILE = os.path.join(CONF_DIR, "hosts.json")
 INVENTORY_FILE = os.path.join(CONF_DIR, "inventory.json")
 ALIASES_FILE = os.path.join(CONF_DIR, "aliases.json")
@@ -340,6 +341,16 @@ def profile_sort_key(name):
     return (2, 0, name)
 
 
+def migrate_conf():
+    if os.environ.get("SWITCHBOARD_HOME") or os.environ.get("CLAUDE_CHROME_HOME"):
+        return
+    if os.path.isdir(LEGACY_CONF_DIR) and not os.path.exists(CONF_DIR):
+        try:
+            os.rename(LEGACY_CONF_DIR, CONF_DIR)
+        except OSError:
+            pass
+
+
 def ensure_conf():
     os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
     if not os.path.exists(HOSTS_FILE):
@@ -356,7 +367,7 @@ def load_hosts():
 
 
 def write_json(path, data, mode=0o600):
-    tmp = path + ".claude-chrome.tmp"
+    tmp = path + ".switchboard.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2, ensure_ascii=False)
         f.write("\n")
@@ -802,7 +813,7 @@ def pick_one(query, records, need_device=True):
         uniq.setdefault(rec_key(r), r)
     hits = list(uniq.values())
     if not hits:
-        raise UserError("Не нашел браузер по \"%s\". Посмотри claude-chrome status, цель можно задать device, алиасом, Google-почтой, именем профиля или хост:профиль" % query)
+        raise UserError("Не нашел браузер по \"%s\". Посмотри switchboard status, цель можно задать device, алиасом, Google-почтой, именем профиля или хост:профиль" % query)
     if len(hits) > 1:
         lines = ["Под \"%s\" подходит несколько браузеров, уточни:" % query]
         for r in hits:
@@ -1092,7 +1103,7 @@ def cmd_resolve(args):
     print("Подключены к мосту сейчас")
     table(rows)
     if data["missing"]:
-        print("\nЕсть в инвентаре, но этой сессии на мосту не видны (claude-chrome open <device>, чтобы подключить)")
+        print("\nЕсть в инвентаре, но этой сессии на мосту не видны (switchboard open <device>, чтобы подключить)")
         rows = [("device", "где", "Google", "Claude", "почему")]
         for row in data["missing"]:
             rows.append((short(row["device_id"]), row["where"], row["google_user"] or "-", row["account"], row["reason"]))
@@ -1340,7 +1351,7 @@ BRIDGE_TEXT = 1200
 BRIDGE_LOCK = threading.Lock()
 BRIDGE_ACT_LOCK = threading.Lock()
 BRIDGE_PEERS = {"at": 0.0, "ok": False, "codex": {}}
-LAUNCH_AGENTS = os.path.expanduser(os.environ.get("CLAUDE_CHROME_LAUNCH_AGENTS", "~/Library/LaunchAgents"))
+LAUNCH_AGENTS = os.path.expanduser(os.environ.get("SWITCHBOARD_LAUNCH_AGENTS", "~/Library/LaunchAgents"))
 UUID_RE = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}")
 
 
@@ -1362,7 +1373,7 @@ def bridge_default_socket(script):
 
 
 def find_bridge():
-    want = os.environ.get("CLAUDE_CHROME_BRIDGE")
+    want = os.environ.get("SWITCHBOARD_BRIDGE")
     for path in sorted(glob.glob(os.path.join(LAUNCH_AGENTS, "*.plist"))):
         try:
             with open(path, "rb") as f:
@@ -1778,7 +1789,7 @@ UI_LOCK = threading.Lock()
 
 
 class UiHandler(http.server.BaseHTTPRequestHandler):
-    server_version = "claude-chrome"
+    server_version = "switchboard"
     sys_version = ""
 
     def log_message(self, fmt, *args):
@@ -1806,8 +1817,8 @@ class UiHandler(http.server.BaseHTTPRequestHandler):
         if origin and not (origin.startswith("http://") and origin[7:] in allowed):
             self.reply(403, {"error": "Запрос с чужой страницы"})
             return False
-        if api and self.headers.get("X-Claude-Chrome") != "1":
-            self.reply(403, {"error": "Нет заголовка X-Claude-Chrome"})
+        if api and self.headers.get("X-Switchboard") != "1":
+            self.reply(403, {"error": "Нет заголовка X-Switchboard"})
             return False
         return True
 
@@ -1884,7 +1895,7 @@ def cmd_ui(args):
     port = server.server_address[1]
     server.allowed_hosts = {"127.0.0.1:%d" % port, "localhost:%d" % port}
     url = "http://127.0.0.1:%d/" % port
-    print("Интерфейс claude-chrome: %s (Ctrl+C, чтобы остановить)" % url, flush=True)
+    print("Интерфейс switchboard: %s (Ctrl+C, чтобы остановить)" % url, flush=True)
     if not args.no_open:
         webbrowser.open(url)
     try:
@@ -1898,8 +1909,8 @@ def cmd_ui(args):
 
 def build_parser():
     p = argparse.ArgumentParser(
-        prog="claude-chrome",
-        description="Какой сессией, каким браузером и на каком компьютере работает Claude in Chrome",
+        prog="switchboard",
+        description="Сессии Claude: в каком браузере работает Claude in Chrome и с кем они переписываются через мост с Codex",
     )
     sub = p.add_subparsers(dest="cmd")
     s = sub.add_parser("status", help="браузеры по компьютерам, закрепления сессий, локальный канал")
@@ -1959,6 +1970,7 @@ def main(argv):
     if argv and argv[0] == "--scan-json":
         sys.stdout.write(json.dumps(scan_local(), ensure_ascii=True))
         return 0
+    migrate_conf()
     args = build_parser().parse_args(argv)
     if args.cmd is None:
         args = build_parser().parse_args(["status"] + argv)
@@ -2154,7 +2166,7 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
       <span><i class="bad"></i>не работает</span>
       <span><span class="dotl"></span>профиль Chrome открыт</span>
     </div>
-    <p class="foot">Подключение действует на новые сессии. Подробности в терминале: <code>claude-chrome status</code></p>
+    <p class="foot">Подключение действует на новые сессии. Подробности в терминале: <code>switchboard status</code></p>
   </section>
   <section id="view-bridge" hidden>
     <div class="bcard" id="bcard"></div>
@@ -2170,7 +2182,7 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
       <span><i class="bad"></i>доставка на паузе</span>
       <span><i class="idle"></i>сессия Claude закрыта</span>
     </div>
-    <p class="foot">Мост пересылает сообщения между сессиями Claude и чатами Codex, здесь видна переписка за две недели. Подробности в терминале: <code>claude-chrome bridge</code></p>
+    <p class="foot">Мост пересылает сообщения между сессиями Claude и чатами Codex, здесь видна переписка за две недели. Подробности в терминале: <code>switchboard bridge</code></p>
   </section>
 </main>
 <div class="toasts" id="toasts"></div>
@@ -2193,7 +2205,7 @@ const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString("ru-RU", {hour: "2-
 const board = $("board");
 
 async function api(path, body) {
-  const opts = {headers: {"X-Claude-Chrome": "1"}};
+  const opts = {headers: {"X-Switchboard": "1"}};
   if (body !== undefined) {
     opts.method = "POST";
     opts.headers["Content-Type"] = "application/json";

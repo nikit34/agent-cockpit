@@ -82,15 +82,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             backing: .buffered,
             defer: false
         )
-        window.title = "Claude Chrome"
+        window.title = "Claude Switchboard"
         window.minSize = NSSize(width: 720, height: 480)
         window.contentView = webView
         window.delegate = self
         window.isReleasedWhenClosed = false
-        if !window.setFrameUsingName("ClaudeChromeMain") {
+        if !window.setFrameUsingName("SwitchboardMain") {
             window.center()
         }
-        window.setFrameAutosaveName("ClaudeChromeMain")
+        window.setFrameAutosaveName("SwitchboardMain")
         webView.loadHTMLString(loadingPage, baseURL: nil)
     }
 
@@ -121,8 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Обновить", action: #selector(reload), keyEquivalent: "r")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Скрыть Claude Chrome", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "Завершить Claude Chrome", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Скрыть Claude Switchboard", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Завершить Claude Switchboard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         let editItem = NSMenuItem()
         main.addItem(editItem)
@@ -148,9 +148,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func buildStatusItem() {
-        UserDefaults.standard.register(defaults: ["NSStatusItem Preferred Position ClaudeChromeBridge": 520])
+        UserDefaults.standard.register(defaults: ["NSStatusItem Preferred Position SwitchboardBridge": 520])
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.autosaveName = "ClaudeChromeBridge"
+        statusItem.autosaveName = "SwitchboardBridge"
         let menu = NSMenu()
         menu.delegate = self
         menu.autoenablesItems = false
@@ -177,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         loginItem = NSMenuItem(title: "Запускать при входе в систему", action: #selector(toggleLogin), keyEquivalent: "")
         loginItem.target = self
         menu.addItem(loginItem)
-        let quit = NSMenuItem(title: "Завершить Claude Chrome", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Завершить Claude Switchboard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
         statusItem.menu = menu
         show("Запускаю", detail: "", symbol: "link")
@@ -211,12 +211,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func call(_ path: String, post: Bool, done: @escaping ([String: Any]?, String?) -> Void) {
         guard let base = serverURL, let url = URL(string: path, relativeTo: base) else {
-            done(nil, "Claude Chrome еще запускается")
+            done(nil, "Claude Switchboard еще запускается")
             return
         }
         var request = URLRequest(url: url)
         request.timeoutInterval = post ? 45 : 20
-        request.setValue("1", forHTTPHeaderField: "X-Claude-Chrome")
+        request.setValue("1", forHTTPHeaderField: "X-Switchboard")
         if post {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -246,7 +246,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self.checking = false
             if self.restarting { return }
             guard let health = health, error == nil else {
-                self.show("Claude Chrome не отвечает", detail: error ?? "", symbol: "exclamationmark.circle")
+                self.show("Claude Switchboard не отвечает", detail: error ?? "", symbol: "exclamationmark.circle")
                 return
             }
             self.applyHealth(health)
@@ -335,12 +335,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func scriptPath() -> String? {
-        return Bundle.main.path(forResource: "claude-chrome", ofType: nil)
+        return Bundle.main.path(forResource: "switchboard", ofType: nil)
     }
 
     func startServer() {
         guard let script = scriptPath() else {
-            fatal("В приложении нет скрипта claude-chrome, пересобери его через macos/build.sh")
+            fatal("В приложении нет скрипта switchboard, пересобери его через macos/build.sh")
             return
         }
         let process = Process()
@@ -398,12 +398,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func serverExited(_ status: Int32) {
         if quitting { return }
         let details = errors.trimmingCharacters(in: .whitespacesAndNewlines)
-        fatal("Сервер claude-chrome остановился с кодом \(status)" + (details.isEmpty ? "" : "\n\n" + details))
+        fatal("Сервер switchboard остановился с кодом \(status)" + (details.isEmpty ? "" : "\n\n" + details))
     }
 
     func fatal(_ message: String) {
         let alert = NSAlert()
-        alert.messageText = "Claude Chrome не запустился"
+        alert.messageText = "Claude Switchboard не запустился"
         alert.informativeText = message
         alert.alertStyle = .critical
         alert.addButton(withTitle: "Закрыть")

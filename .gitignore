@@ -5,3 +5,6 @@ AGENTS.md
 .mcp.json
 *.jsonl
 dist/
+.build/
+*.sock
+*.sqlite3*

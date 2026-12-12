@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Claude Chrome</string>
+    <string>Claude Switchboard</string>
     <key>CFBundleDisplayName</key>
-    <string>Claude Chrome</string>
+    <string>Claude Switchboard</string>
     <key>CFBundleIdentifier</key>
-    <string>io.github.nikit34.claude-chrome</string>
+    <string>io.github.nikit34.claude-switchboard</string>
     <key>CFBundleExecutable</key>
-    <string>ClaudeChrome</string>
+    <string>ClaudeSwitchboard</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
