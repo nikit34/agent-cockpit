@@ -22,6 +22,7 @@ import urllib.parse
 import webbrowser
 
 EXT_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"
+STORE_URL = "https://chromewebstore.google.com/detail/" + EXT_ID
 STORE_KEYS = (
     "bridgeDeviceId",
     "bridgeDisplayName",
@@ -329,17 +330,19 @@ def scan_local():
             listed = [d for d in os.listdir(root) if d == "Default" or d.startswith("Profile ")]
         except OSError:
             listed = []
+        found = []
         for pdir in sorted(set(list(cache.keys()) + listed), key=profile_sort_key):
             ppath = os.path.join(root, pdir)
+            if not os.path.isdir(ppath):
+                continue
             setting = extension_setting(ppath)
             store = os.path.join(ppath, "Local Extension Settings", EXT_ID)
-            if setting is None and not os.path.isdir(os.path.join(ppath, "Extensions", EXT_ID)):
-                continue
-            data, errs = read_extension_store(store) if os.path.isdir(store) else ({}, [])
+            installed = setting is not None or os.path.isdir(os.path.join(ppath, "Extensions", EXT_ID))
+            data, errs = read_extension_store(store) if installed and os.path.isdir(store) else ({}, [])
             errors.extend("%s/%s %s" % (browser, pdir, e) for e in errs)
             info = cache.get(pdir, {}) or {}
             problem = data.get("lastAuthFailureReason") or ("logged_out" if data.get("loggedOut") else None)
-            items.append({
+            found.append({
                 "browser": browser,
                 "app": app,
                 "profile_dir": pdir,
@@ -354,7 +357,10 @@ def scan_local():
                 "account_uuid": data.get("accountUuid"),
                 "org_uuid": data.get("tokenOrgUuid"),
                 "auth_problem": problem,
+                "installed": installed,
             })
+        if browser == "Chrome" or any(item["installed"] for item in found):
+            items.extend(found)
     return {
         "computer": computer_name(),
         "platform": pkey,
@@ -527,6 +533,95 @@ def build_records(result, aliases):
     return records
 
 
+SHELL_FILES = ("~/.zshenv", "~/.zprofile", "~/.zshrc", "~/.bash_profile", "~/.bashrc", "~/.profile", "~/.config/fish/config.fish")
+CONFIG_DIR_RE = re.compile(r"""CLAUDE_CONFIG_DIR(?:=|\s+)["']?((?:~|\$HOME|\$\{HOME\}|/)[^\s"';)`]*)""")
+
+
+def expand_dir(text):
+    home = os.path.expanduser("~")
+    text = text.replace("${HOME}", home).replace("$HOME", home)
+    return os.path.normpath(os.path.expanduser(text))
+
+
+def config_dirs_from_shell():
+    out = []
+    for name in SHELL_FILES:
+        try:
+            with open(os.path.expanduser(name), encoding="utf-8", errors="replace") as f:
+                text = f.read(400000)
+        except OSError:
+            continue
+        out += [expand_dir(m.group(1)) for m in CONFIG_DIR_RE.finditer(text)]
+    return out
+
+
+def config_dirs_from_processes():
+    out = []
+    if sys.platform == "linux":
+        for env_file in glob.glob("/proc/[0-9]*/environ"):
+            try:
+                with open(os.path.join(os.path.dirname(env_file), "comm")) as f:
+                    if f.read().strip() != "claude":
+                        continue
+                with open(env_file, "rb") as f:
+                    env = f.read().split(b"\0")
+            except OSError:
+                continue
+            out += [expand_dir(v[18:].decode("utf-8", "replace")) for v in env if v.startswith(b"CLAUDE_CONFIG_DIR=")]
+        return out
+    if sys.platform != "darwin":
+        return out
+    try:
+        procs = subprocess.run(["ps", "-axo", "pid=,comm="], capture_output=True, text=True, timeout=5).stdout
+        pids = [line.split(None, 1)[0] for line in procs.splitlines()
+                if len(line.split(None, 1)) == 2 and os.path.basename(line.split(None, 1)[1].strip()) == "claude"]
+        if not pids:
+            return out
+        env = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", ",".join(pids[:200])],
+                             capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return out
+    return [expand_dir(m.group(1)) for m in re.finditer(r"(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)", env)]
+
+
+def has_account(path):
+    account = (load_json(path, {}) or {}).get("oauthAccount") or {}
+    return bool(account.get("accountUuid") or account.get("emailAddress"))
+
+
+def claude_dirs():
+    home = os.path.expanduser("~")
+    out = [("code", os.path.join(home, ".claude"), os.path.join(home, ".claude.json"), "claude в терминале без CLAUDE_CONFIG_DIR")]
+    seen = {os.path.realpath(out[0][2])}
+    names = {"code", "desktop"}
+
+    def add(name, folder, note, need_account):
+        path = os.path.join(folder, ".claude.json")
+        real = os.path.realpath(path)
+        if real in seen or not os.path.isfile(path) or (need_account and not has_account(path)):
+            return
+        base, n = name or "claude", 2
+        name = base
+        while name in names:
+            name = "%s-%d" % (base, n)
+            n += 1
+        seen.add(real)
+        names.add(name)
+        out.append((name, folder, path, note))
+
+    for path in sorted(glob.glob(os.path.join(home, ".claude", "accounts", "*", ".claude.json"))):
+        add(os.path.basename(os.path.dirname(path)), os.path.dirname(path), "профиль ~/.claude/accounts", False)
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    if env_dir:
+        add("env", expand_dir(env_dir), "CLAUDE_CONFIG_DIR этой оболочки", False)
+    found = [d for pattern in ("~/.claude*", "~/.config/claude*") for d in sorted(glob.glob(os.path.expanduser(pattern))) if os.path.isdir(d)]
+    running = [d for d in config_dirs_from_processes() if d.startswith(home + "/")]
+    for folder in found + config_dirs_from_shell() + running:
+        short_dir = folder.replace(home, "~", 1) if folder.startswith(home + "/") else folder
+        add(os.path.basename(folder).lstrip(".") or None, folder, "CLAUDE_CONFIG_DIR=" + short_dir, True)
+    return out
+
+
 def session_configs():
     configs = []
     seen = set()
@@ -557,12 +652,8 @@ def session_configs():
             "default_enabled": default_enabled,
         })
 
-    add("code", os.path.expanduser("~/.claude.json"), "cli", "claude в терминале без CLAUDE_CONFIG_DIR")
-    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-    for path in sorted(glob.glob(os.path.expanduser("~/.claude/accounts/*/.claude.json"))):
-        add(os.path.basename(os.path.dirname(path)), path, "cli", "профиль ~/.claude/accounts")
-    if env_dir:
-        add("env", os.path.join(os.path.expanduser(env_dir), ".claude.json"), "cli", "CLAUDE_CONFIG_DIR этой оболочки")
+    for name, folder, path, note in claude_dirs():
+        add(name, path, "cli", note)
     add("desktop", DESKTOP_CONFIG, "desktop", "чат, Cowork и вкладка Code приложения Claude")
     mails = {c["account_uuid"]: c["email"] for c in configs if c.get("account_uuid") and c.get("email")}
     for c in configs:
@@ -604,7 +695,9 @@ def where(rec):
 
 def rec_state(rec, labels):
     notes = []
-    if not rec.get("device_id"):
+    if rec.get("installed") is False:
+        notes.append("расширение не установлено")
+    elif not rec.get("device_id"):
         notes.append("ни разу не подключалось к мосту")
     if not rec.get("enabled", True):
         notes.append("расширение выключено")
@@ -675,7 +768,7 @@ def native_info():
 
 
 def print_browsers(hosts, result, records, labels):
-    print("Браузеры с расширением Claude in Chrome")
+    print("Профили Chrome и расширение Claude in Chrome")
     for host in hosts:
         name = host["name"]
         data = result.get(name)
@@ -1212,6 +1305,7 @@ def cmd_hosts(args):
 
 
 REASONS = {
+    "missing": ("расширение не установлено", "Поставь Claude in Chrome в этом профиле и войди%s"),
     "never": ("расширение не подключалось", "Открой профиль и войди в расширение%s"),
     "disabled": ("расширение выключено", "Включи его на странице расширений этого профиля"),
     "login": ("нужно войти в расширение", "Открой профиль и войди в расширение%s"),
@@ -1221,6 +1315,8 @@ RECENTLY_OPENED = {}
 
 
 def unusable_code(cfg, rec):
+    if rec.get("installed") is False:
+        return "missing"
     if not rec.get("device_id"):
         return "never"
     if not rec.get("enabled", True):
@@ -1277,6 +1373,7 @@ def browser_view(rec, host):
         "tone": sum(ord(ch) for ch in rec_key(rec)) % 6,
         "open": is_open(rec),
         "openable": can_open(rec, host),
+        "installed": rec.get("installed") is not False,
         "problem": REASONS[base][0] if base else None,
     }
 
@@ -1423,6 +1520,14 @@ def api_attach(body):
 def api_open(body):
     hosts, result, records, configs, labels = load_world()
     rec = ui_find(records, body.get("profile"))
+    if body.get("store"):
+        try:
+            do_open(rec, hosts, STORE_URL)
+        except (UserError, subprocess.SubprocessError, OSError) as exc:
+            raise UserError(str(exc))
+        RECENTLY_OPENED[rec_key(rec)] = time.time()
+        place = place_of(rec)
+        return {"message": "Открыл страницу расширения в профиле \"%s\"%s" % (profile_title(rec), " " + place if place else "")}
     opened, error = open_for_ui(rec, hosts)
     if not opened:
         raise UserError(error)
@@ -1558,17 +1663,7 @@ def bridge_problem(info, running):
 
 
 def claude_profiles():
-    base = os.path.expanduser("~/.claude")
-    out = [("code", base)]
-    for path in sorted(glob.glob(os.path.join(base, "accounts", "*"))):
-        if os.path.isdir(path):
-            out.append((os.path.basename(path), path))
-    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
-    if env_dir:
-        env_dir = os.path.expanduser(env_dir)
-        if all(os.path.realpath(p) != os.path.realpath(env_dir) for _, p in out):
-            out.append(("env", env_dir))
-    return out
+    return [(name, folder) for name, folder, path, note in claude_dirs()]
 
 
 def pid_alive(pid):
@@ -2167,6 +2262,8 @@ svg.wires .end { stroke: none; }
 .picking .br.cannot { opacity: .42; cursor: pointer; }
 .picking .br.cannot .why { color: var(--err); }
 .br.cur { background: var(--accent-weak); }
+.br.none:not(.can):not(.cannot) { opacity: .62; }
+.top .refresh { font-size: 12.5px; padding: 3px 10px; }
 .empty { color: var(--muted); font-size: 13px; }
 .legend { display: flex; gap: 18px; flex-wrap: wrap; margin-top: 26px; color: var(--muted); font-size: 12.5px; align-items: center; }
 .legend i { display: inline-block; width: 26px; vertical-align: middle; margin-right: 6px; border-top: 2.25px solid var(--accent); }
@@ -2242,6 +2339,7 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
     </nav>
     <div class="grow"></div>
     <div class="status" id="status"><span class="spinner"></span><span id="status-text">Загружаю</span></div>
+    <button class="refresh" id="refresh" title="Заново найти профили Chrome и Claude на всех компьютерах">Обновить</button>
   </div>
   <section id="view-browsers">
     <div class="hint" id="hint"></div>
@@ -2383,7 +2481,7 @@ function treeHtml(t) {
 }
 
 function brHtml(b) {
-  return '<div class="br" data-key="' + esc(b.key) + '" tabindex="0" role="button">' +
+  return '<div class="br' + (b.installed ? "" : " none") + '" data-key="' + esc(b.key) + '" tabindex="0" role="button">' +
     '<span class="av t' + b.tone + '">' + esc(b.initial) + "</span>" +
     '<span class="t"><b>' + esc(b.label) + "</b>" + (b.sub ? '<span class="sub">' + esc(b.sub) + "</span>" : "") +
     '<span class="why">' + esc(b.problem || "") + "</span></span>" +
@@ -2602,7 +2700,9 @@ function pickBrowser(id, key) {
   const blocked = s.blocked[key];
   if (blocked) {
     const b = browserByKey(key);
-    const action = b && b.openable ? {label: "Открыть профиль", run: () => act("/api/open", {profile: key})} : null;
+    const action = !b || !b.openable ? null : b.installed
+      ? {label: "Открыть профиль", run: () => act("/api/open", {profile: key})}
+      : {label: "Поставить расширение", run: () => act("/api/open", {profile: key, store: true})};
     toast(blocked.reason[0].toUpperCase() + blocked.reason.slice(1) + ". " + blocked.hint, "warn", action);
     return;
   }
@@ -2966,10 +3066,14 @@ document.addEventListener("keydown", (e) => {
 new ResizeObserver(() => requestAnimationFrame(drawLines)).observe(board);
 new ResizeObserver(() => requestAnimationFrame(drawBLines)).observe(bboard);
 window.addEventListener("focus", () => {
-  if (tab === "browsers" && Date.now() - lastLive > 30000) load(true);
+  if (tab === "browsers") load(Date.now() - lastLive > 30000);
   if (tab === "bridge" && Date.now() - bLoadedAt > 15000) loadBridge(true);
 });
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
+$("refresh").addEventListener("click", () => {
+  if (tab === "bridge") loadBridge(false);
+  else load(true);
+});
 setInterval(() => {
   if (tab === "bridge" && document.visibilityState === "visible" && Date.now() - bLoadedAt > 20000) loadBridge(true);
   if (tab === "browsers" && pending && !loading && !acting && !drag) load(false);
