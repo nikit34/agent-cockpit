@@ -2299,6 +2299,10 @@ let liveAt = 0;
 let selected = null;
 let notice = null;
 let phrase = "";
+let phraseWhere = "";
+let pending = null;
+let hintHtml = null;
+let stateSig = "";
 let drag = null;
 let suppressClick = false;
 let queued = null;
@@ -2424,19 +2428,21 @@ function render() {
 
 function renderHint() {
   const h = $("hint");
+  let html;
   if (selected) {
     const s = sessionById(selected);
-    let html = "<span>Куда подключить <b>" + esc(s.title) + "</b>? Подходят браузеры, где расширение вошло как " + esc(s.account || "тот же аккаунт Claude") + '</span><span class="grow"></span>';
+    html = "<span>Куда подключить <b>" + esc(s.title) + "</b>? Подходят браузеры, где расширение вошло как " + esc(s.account || "тот же аккаунт Claude") + '</span><span class="grow"></span>';
     if (s.current || s.state === "missing") html += '<button data-unpin="' + esc(s.id) + '">Отключить</button>';
     html += "<button data-cancel>Отмена</button>";
-    h.className = "hint active";
-    h.innerHTML = html;
   } else if (notice) {
-    h.className = "hint";
-    h.innerHTML = notice;
+    html = notice;
   } else {
-    h.className = "hint";
-    h.innerHTML = "<span>Нажми на сессию, а потом на браузер, или протяни линию от кружка сессии к браузеру</span>";
+    html = "<span>Нажми на сессию, а потом на браузер, или протяни линию от кружка сессии к браузеру</span>";
+  }
+  h.className = selected ? "hint active" : "hint";
+  if (hintHtml !== html) {
+    h.innerHTML = html;
+    hintHtml = html;
   }
 }
 
@@ -2536,9 +2542,14 @@ async function load(live) {
     if (seq !== actSeq || acting) {
       if (queued === null) queued = false;
     } else {
+      const sig = JSON.stringify([next.trees, next.computers]);
       state = next;
-      render();
+      if (sig !== stateSig) {
+        stateSig = sig;
+        render();
+      }
       setStatus(statusText(), false);
+      checkPending();
     }
   } catch (e) {
     setStatus(e.message, false);
@@ -2558,6 +2569,8 @@ async function act(path, body, sess) {
     toast(r.message, r.warn ? "warn" : "");
     if (sess && body.profile && r.device_id) {
       phrase = "Переключись на браузер Chrome \"" + r.label + "\" через select_browser, deviceId " + r.device_id;
+      phraseWhere = r.phrase_only ? "в любой чат или сессию Code приложения Claude" : "в открытую сессию";
+      pending = r.phrase_only ? {session: sess.id, key: body.profile, label: r.label, until: Date.now() + 600000} : null;
       const lead = r.phrase_only
         ? "Приложение Claude возьмет <b>" + esc(r.label) + "</b>, когда любой его чат или сессия Code выполнит фразу"
         : "Уже открытые сессии <b>" + esc(sess.title) + "</b> остались в прежнем браузере. Чтобы переключить такую сессию, отправь ей фразу";
@@ -2571,6 +2584,19 @@ async function act(path, body, sess) {
     acting = false;
   }
   await load(false);
+}
+
+function checkPending() {
+  if (!pending) return;
+  const s = sessionById(pending.session);
+  if (s && s.current === pending.key) {
+    toast("Приложение Claude переключилось на \"" + pending.label + "\"");
+    pending = null;
+    notice = null;
+    renderHint();
+  } else if (Date.now() > pending.until) {
+    pending = null;
+  }
 }
 
 function copyText(text) {
@@ -2685,7 +2711,7 @@ $("hint").addEventListener("click", (e) => {
   if (!btn) return;
   if (btn.hasAttribute("data-cancel")) select(null);
   else if (btn.hasAttribute("data-unpin")) { const s = sessionById(btn.dataset.unpin); notice = null; act("/api/attach", {session: s.id, profile: null}, s); }
-  else if (btn.hasAttribute("data-copy")) copyText(phrase).then(() => toast("Фраза скопирована, вставь ее в открытую сессию"), () => toast(phrase, "warn"));
+  else if (btn.hasAttribute("data-copy")) copyText(phrase).then(() => toast("Фраза скопирована, вставь ее " + phraseWhere), () => toast(phrase, "warn"));
   else if (btn.hasAttribute("data-dismiss")) { notice = null; renderHint(); }
 });
 
@@ -2969,6 +2995,7 @@ window.addEventListener("focus", () => {
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 setInterval(() => {
   if (tab === "bridge" && document.visibilityState === "visible" && Date.now() - bLoadedAt > 20000) loadBridge(true);
+  if (tab === "browsers" && pending && !loading && !acting && !drag) load(false);
 }, 5000);
 
 (async () => {
