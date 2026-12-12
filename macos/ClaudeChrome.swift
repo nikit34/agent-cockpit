@@ -1,4 +1,5 @@
 import AppKit
+import ServiceManagement
 import WebKit
 
 let loadingPage = """
@@ -8,23 +9,54 @@ body { margin: 0; height: 100vh; display: grid; place-items: center; font: 14px 
 </style></head><body>Запускаю</body></html>
 """
 
-final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNavigationDelegate, WKScriptMessageHandler {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, WKNavigationDelegate, WKScriptMessageHandler {
     var window: NSWindow!
     var webView: WKWebView!
     var server: Process?
     var output = ""
     var errors = ""
     var serverURL: URL?
+    var pendingTab: String?
     var quitting = false
+    var loginLaunch = false
+    var statusItem: NSStatusItem!
+    let healthItem = NSMenuItem(title: "Запускаю", action: nil, keyEquivalent: "")
+    let detailItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    var restartItem: NSMenuItem!
+    var logItem: NSMenuItem!
+    var loginItem: NSMenuItem!
+    var bridgeFound = false
+    var bridgeLog = false
+    var checking = false
+    var restarting = false
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        if let event = NSAppleEventManager.shared().currentAppleEvent,
+           event.eventID == AEEventID(kAEOpenApplication),
+           event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem) {
+            loginLaunch = true
+            NSApp.setActivationPolicy(.accessory)
+        }
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
+        buildStatusItem()
         buildWindow()
         startServer()
-        NSApp.activate(ignoringOtherApps: true)
+        if !loginLaunch {
+            showWindow(tab: nil)
+        }
+        let timer = Timer(timeInterval: 15, target: self, selector: #selector(refreshHealth), userInfo: nil, repeats: true)
+        RunLoop.main.add(timer, forMode: .common)
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        return false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow(tab: nil)
         return true
     }
 
@@ -33,6 +65,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         if let server = server, server.isRunning {
             server.terminate()
         }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
     }
 
     func buildWindow() {
@@ -50,12 +86,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         window.minSize = NSSize(width: 720, height: 480)
         window.contentView = webView
         window.delegate = self
+        window.isReleasedWhenClosed = false
         if !window.setFrameUsingName("ClaudeChromeMain") {
             window.center()
         }
         window.setFrameAutosaveName("ClaudeChromeMain")
-        window.makeKeyAndOrderFront(nil)
         webView.loadHTMLString(loadingPage, baseURL: nil)
+    }
+
+    func showWindow(tab: String?) {
+        NSApp.setActivationPolicy(.regular)
+        window.makeKeyAndOrderFront(nil)
+        window.orderFrontRegardless()
+        DispatchQueue.main.async { [weak self] in
+            if #available(macOS 14.0, *) {
+                NSApp.activate()
+            } else {
+                NSApp.activate(ignoringOtherApps: true)
+            }
+            self?.window.makeKeyAndOrderFront(nil)
+        }
+        guard let tab = tab else { return }
+        if serverURL == nil {
+            pendingTab = tab
+        } else {
+            webView.evaluateJavaScript("location.hash = '\(tab)'", completionHandler: nil)
+        }
     }
 
     func buildMenu() {
@@ -75,6 +131,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         editMenu.addItem(withTitle: "Вставить", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
         editMenu.addItem(withTitle: "Выделить все", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
+        let viewItem = NSMenuItem()
+        main.addItem(viewItem)
+        let viewMenu = NSMenu(title: "Вид")
+        viewMenu.addItem(withTitle: "Браузеры Chrome", action: #selector(openBrowsers), keyEquivalent: "1")
+        viewMenu.addItem(withTitle: "Мост с Codex", action: #selector(openBridge), keyEquivalent: "2")
+        viewItem.submenu = viewMenu
         let windowItem = NSMenuItem()
         main.addItem(windowItem)
         let windowMenu = NSMenu(title: "Окно")
@@ -83,6 +145,187 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         windowItem.submenu = windowMenu
         NSApp.mainMenu = main
         NSApp.windowsMenu = windowMenu
+    }
+
+    func buildStatusItem() {
+        UserDefaults.standard.register(defaults: ["NSStatusItem Preferred Position ClaudeChromeBridge": 520])
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.autosaveName = "ClaudeChromeBridge"
+        let menu = NSMenu()
+        menu.delegate = self
+        menu.autoenablesItems = false
+        healthItem.isEnabled = false
+        detailItem.isEnabled = false
+        detailItem.isHidden = true
+        menu.addItem(healthItem)
+        menu.addItem(detailItem)
+        menu.addItem(.separator())
+        let browsers = NSMenuItem(title: "Браузеры Chrome", action: #selector(openBrowsers), keyEquivalent: "")
+        browsers.target = self
+        menu.addItem(browsers)
+        let bridge = NSMenuItem(title: "Переписка через мост", action: #selector(openBridge), keyEquivalent: "")
+        bridge.target = self
+        menu.addItem(bridge)
+        menu.addItem(.separator())
+        restartItem = NSMenuItem(title: "Перезапустить мост", action: #selector(restartBridge), keyEquivalent: "")
+        restartItem.target = self
+        menu.addItem(restartItem)
+        logItem = NSMenuItem(title: "Открыть журнал ошибок моста", action: #selector(openLog), keyEquivalent: "")
+        logItem.target = self
+        menu.addItem(logItem)
+        menu.addItem(.separator())
+        loginItem = NSMenuItem(title: "Запускать при входе в систему", action: #selector(toggleLogin), keyEquivalent: "")
+        loginItem.target = self
+        menu.addItem(loginItem)
+        let quit = NSMenuItem(title: "Завершить Claude Chrome", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.addItem(quit)
+        statusItem.menu = menu
+        show("Запускаю", detail: "", symbol: "link")
+        updateItems()
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        updateLoginItem()
+        refreshHealth()
+    }
+
+    func updateItems() {
+        restartItem.isEnabled = bridgeFound && !restarting && serverURL != nil
+        logItem.isEnabled = bridgeLog && serverURL != nil
+    }
+
+    func updateLoginItem() {
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+    }
+
+    func show(_ title: String, detail: String, symbol: String) {
+        healthItem.title = title
+        detailItem.title = detail
+        detailItem.isHidden = detail.isEmpty
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+        image?.isTemplate = true
+        statusItem.button?.image = image
+        statusItem.button?.toolTip = detail.isEmpty ? title : title + "\n" + detail
+        statusItem.button?.setAccessibilityLabel(title)
+    }
+
+    func call(_ path: String, post: Bool, done: @escaping ([String: Any]?, String?) -> Void) {
+        guard let base = serverURL, let url = URL(string: path, relativeTo: base) else {
+            done(nil, "Claude Chrome еще запускается")
+            return
+        }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = post ? 45 : 20
+        request.setValue("1", forHTTPHeaderField: "X-Claude-Chrome")
+        if post {
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data("{}".utf8)
+        }
+        URLSession.shared.dataTask(with: request) { data, response, error in
+            var object: [String: Any]?
+            if let data = data {
+                object = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+            }
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            var message: String?
+            if let error = error {
+                message = error.localizedDescription
+            } else if status != 200 {
+                message = (object?["error"] as? String) ?? "Ошибка \(status)"
+            }
+            DispatchQueue.main.async { done(object, message) }
+        }.resume()
+    }
+
+    @objc func refreshHealth() {
+        guard serverURL != nil, !checking, !restarting else { return }
+        checking = true
+        call("/api/bridge/health", post: false) { [weak self] health, error in
+            guard let self = self else { return }
+            self.checking = false
+            if self.restarting { return }
+            guard let health = health, error == nil else {
+                self.show("Claude Chrome не отвечает", detail: error ?? "", symbol: "exclamationmark.circle")
+                return
+            }
+            self.applyHealth(health)
+        }
+    }
+
+    func applyHealth(_ health: [String: Any]) {
+        let found = health["found"] as? Bool ?? false
+        let running = health["running"] as? Bool ?? false
+        let paused = health["paused"] as? Int ?? 0
+        bridgeFound = found
+        bridgeLog = health["log"] as? Bool ?? false
+        let title = health["title"] as? String ?? ""
+        let detail = health["detail"] as? String ?? ""
+        let symbol = !found ? "link" : !running ? "exclamationmark.circle" : paused > 0 ? "exclamationmark.bubble" : "link"
+        show(title, detail: detail, symbol: symbol)
+        updateItems()
+    }
+
+    @objc func openBrowsers() {
+        showWindow(tab: "browsers")
+    }
+
+    @objc func openBridge() {
+        showWindow(tab: "bridge")
+    }
+
+    @objc func restartBridge() {
+        guard !restarting else { return }
+        restarting = true
+        updateItems()
+        show("Мост перезапускается", detail: "", symbol: "arrow.clockwise")
+        call("/api/bridge/restart", post: true) { [weak self] result, error in
+            guard let self = self else { return }
+            self.restarting = false
+            self.updateItems()
+            if let error = error {
+                self.alert("Мост не перезапустился", error)
+            } else if result?["warn"] as? Bool == true {
+                self.alert("Перезапуск моста", result?["message"] as? String ?? "")
+            }
+            self.webView.evaluateJavaScript("window.refreshBridge && window.refreshBridge()", completionHandler: nil)
+            self.refreshHealth()
+        }
+    }
+
+    @objc func openLog() {
+        call("/api/bridge/log", post: true) { [weak self] _, error in
+            if let error = error {
+                self?.alert("Журнал ошибок моста", error)
+            }
+        }
+    }
+
+    @objc func toggleLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled {
+                try service.unregister()
+            } else {
+                try service.register()
+            }
+        } catch {
+            alert("Не получилось изменить запуск при входе", error.localizedDescription)
+        }
+        if service.status == .requiresApproval {
+            SMAppService.openSystemSettingsLoginItems()
+        }
+        updateLoginItem()
+    }
+
+    func alert(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Понятно")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     @objc func reload() {
@@ -97,7 +340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     func startServer() {
         guard let script = scriptPath() else {
-            showError("В приложении нет скрипта claude-chrome, пересобери его через macos/build.sh")
+            fatal("В приложении нет скрипта claude-chrome, пересобери его через macos/build.sh")
             return
         }
         let process = Process()
@@ -130,7 +373,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
             try process.run()
             server = process
         } catch {
-            showError("Не получилось запустить python3: \(error.localizedDescription)")
+            fatal("Не получилось запустить python3: \(error.localizedDescription)")
         }
     }
 
@@ -140,21 +383,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
               let range = output.range(of: "http://127\\.0\\.0\\.1:[0-9]+/", options: .regularExpression),
               let url = URL(string: String(output[range])) else { return }
         serverURL = url
-        webView.load(URLRequest(url: url))
+        var page = url.absoluteString
+        if let tab = pendingTab {
+            page += "#" + tab
+            pendingTab = nil
+        }
+        if let target = URL(string: page) {
+            webView.load(URLRequest(url: target))
+        }
+        updateItems()
+        refreshHealth()
     }
 
     func serverExited(_ status: Int32) {
         if quitting { return }
         let details = errors.trimmingCharacters(in: .whitespacesAndNewlines)
-        showError("Сервер claude-chrome остановился с кодом \(status)" + (details.isEmpty ? "" : "\n\n" + details))
+        fatal("Сервер claude-chrome остановился с кодом \(status)" + (details.isEmpty ? "" : "\n\n" + details))
     }
 
-    func showError(_ message: String) {
+    func fatal(_ message: String) {
         let alert = NSAlert()
         alert.messageText = "Claude Chrome не запустился"
         alert.informativeText = message
         alert.alertStyle = .critical
         alert.addButton(withTitle: "Закрыть")
+        NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
         NSApp.terminate(nil)
     }
@@ -178,5 +431,4 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
-app.setActivationPolicy(.regular)
 app.run()
