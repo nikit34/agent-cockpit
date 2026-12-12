@@ -9,7 +9,7 @@ import stat
 import sys
 import time
 
-from mail_store import BridgeError, MailStore
+from mail_store import LANGUAGES, BridgeError, MailStore
 from session_routes import address, current_session, deliver, discover
 
 SOCKET = Path(__file__).with_name("bridge.sock")
@@ -20,7 +20,8 @@ MAX_PENDING = 100
 MAX_WAIT = 300
 
 
-ROUTED_OPS = ("peers", "post", "read", "reply", "ack")
+MESSAGE_OPS = ("read", "reply", "ack", "status", "retry")
+ROUTED_OPS = ("peers", "post", "language", *MESSAGE_OPS)
 
 
 async def read_frame(reader, timeout):
@@ -103,8 +104,18 @@ async def route_request(mail, changed, request, codex):
 
     actor = address(request.get("as"))
     message_id = request.get("id")
+    if op == "status":
+        return mail.status(actor, message_id)
+    if op == "retry":
+        mail.retry_notice(actor, message_id)
+        changed.set()
+        return {"retry_scheduled": message_id}
+    if op == "language":
+        if "language" in request:
+            mail.set_session_language(actor, request["language"])
+        return {"address": actor, "language": mail.session_language(actor)}
     if op == "read":
-        return {"message": mail.read(actor, message_id)}
+        return {"message": mail.read(actor, message_id, time.time())}
     if op == "ack":
         mail.acknowledge(actor, message_id)
         return {"acknowledged": message_id}
@@ -142,14 +153,18 @@ async def forward_notices(mail, changed, codex, path):
         for item in mail.pending_notices(time.time()):
             # Reserve before touching the destination. An interrupted attempt
             # stays pending, while a confirmed offer gets a longer retry window.
-            if not mail.defer_notice(item["id"], time.time() + 30):
+            if not mail.reserve_notice(item["id"], time.time()):
                 continue
             try:
-                offered = await deliver(codex, path, item)
+                offered = await deliver(
+                    codex, path, item,
+                    recipient_language=mail.session_language(item["to"]),
+                    sender_language=mail.session_language(item["from"]),
+                )
             except (OSError, TimeoutError):
                 offered = False
             if offered:
-                mail.defer_notice(item["id"], time.time() + 900)
+                mail.record_notice(item["id"], time.time())
         next_notice = mail.next_notice_at()
         delay = None if next_notice is None else max(0, next_notice - time.time())
         with suppress(TimeoutError):
@@ -240,8 +255,10 @@ async def client(args):
             request.update(to=args.to, project=str(args.project.resolve()))
         if args.command in ("post", "reply"):
             request["text"] = sys.stdin.read(MAX_MESSAGE + 1)
-        if args.command in ("read", "reply", "ack"):
+        if args.command in MESSAGE_OPS:
             request["id"] = args.message_id
+        if args.command == "language" and args.language is not None:
+            request["language"] = args.language
 
     reader, writer = await asyncio.open_unix_connection(args.socket, limit=MAX_FRAME)
     try:
@@ -292,6 +309,12 @@ def main():
     for operation in ("read", "reply", "ack"):
         message = commands.add_parser(operation)
         message.add_argument("message_id")
+    status = commands.add_parser("status", help="Show delivery status for a sent or received message")
+    status.add_argument("message_id")
+    retry = commands.add_parser("retry", help="Resume paused notifications for a message")
+    retry.add_argument("message_id")
+    language = commands.add_parser("language", help="Show or set this session's language")
+    language.add_argument("language", choices=LANGUAGES, nargs="?")
     args = parser.parse_args()
     try:
         if args.command == "serve":
