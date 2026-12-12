@@ -425,12 +425,15 @@ def ssh_base(host, target, timeout=None):
     return cmd + [target]
 
 
-def scan_remote(host):
+def scan_remote(host, prefer=None):
     with open(os.path.realpath(__file__), "rb") as f:
         script = f.read()
     python = host.get("python", "python3")
     last_error = "нет адреса ssh в hosts.json"
-    for target in ssh_targets(host):
+    targets = ssh_targets(host)
+    if prefer in targets:
+        targets = [prefer] + [t for t in targets if t != prefer]
+    for target in targets:
         cmd = ssh_base(host, target) + ["%s -I - --scan-json" % python]
         try:
             proc = subprocess.run(cmd, input=script, capture_output=True, timeout=60)
@@ -455,8 +458,9 @@ def scan_remotes(hosts, only=None):
     todo = [h for h in hosts if not h.get("local") and (not only or h["name"] in only)]
     if not todo:
         return {}
+    inventory = load_json(INVENTORY_FILE, {}) or {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(todo)) as pool:
-        futures = {h["name"]: pool.submit(scan_remote, h) for h in todo}
+        futures = {h["name"]: pool.submit(scan_remote, h, (inventory.get(h["name"]) or {}).get("via")) for h in todo}
     return {name: future.result() for name, future in futures.items()}
 
 
@@ -553,13 +557,13 @@ def session_configs():
             "default_enabled": default_enabled,
         })
 
-    add("code", os.path.expanduser("~/.claude.json"), "cli", "Code в десктопе и claude без CLAUDE_CONFIG_DIR")
+    add("code", os.path.expanduser("~/.claude.json"), "cli", "claude в терминале без CLAUDE_CONFIG_DIR")
     env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
     for path in sorted(glob.glob(os.path.expanduser("~/.claude/accounts/*/.claude.json"))):
         add(os.path.basename(os.path.dirname(path)), path, "cli", "профиль ~/.claude/accounts")
     if env_dir:
         add("env", os.path.join(os.path.expanduser(env_dir), ".claude.json"), "cli", "CLAUDE_CONFIG_DIR этой оболочки")
-    add("desktop", DESKTOP_CONFIG, "desktop", "чат и Cowork приложения Claude")
+    add("desktop", DESKTOP_CONFIG, "desktop", "чат, Cowork и вкладка Code приложения Claude")
     mails = {c["account_uuid"]: c["email"] for c in configs if c.get("account_uuid") and c.get("email")}
     for c in configs:
         if c.get("account_uuid") and not c.get("email"):
@@ -768,7 +772,10 @@ def print_sessions(configs, records, labels):
             target = (target + " (%s)" % "; ".join(view["problems"])).strip()
         rows.append((view["name"], view["account"], pinned, target))
     table(rows)
+    print("  code это claude в терминале без CLAUDE_CONFIG_DIR, desktop это чат, Cowork и вкладка Code приложения Claude")
     print("  Уже открытая сессия держит выбор в памяти, его меняет только select_browser внутри нее")
+    if any(c["kind"] == "desktop" for c in configs) and desktop_app_running():
+        print("  Приложение Claude запущено, поэтому desktop сейчас меняется только фразой с select_browser в его чате или сессии Code")
 
 
 def print_native(info):
@@ -921,6 +928,24 @@ def update_config(cfg, mutate):
     return holder
 
 
+def desktop_app_running():
+    if sys.platform != "darwin":
+        return False
+    try:
+        proc = subprocess.run(["ps", "-axo", "comm="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return any(line.strip().endswith("/Claude.app/Contents/MacOS/Claude") for line in proc.stdout.splitlines())
+
+
+DESKTOP_BUSY = ("приложение Claude запущено, а оно читает этот выбор только при старте и при любой своей записи "
+                "переписывает файл из памяти")
+
+
+def desktop_busy(cfg):
+    return cfg["kind"] == "desktop" and desktop_app_running()
+
+
 def enable_key(cfg):
     return "coworkBrowserToolsEnabled" if cfg["kind"] == "desktop" else "claudeInChromeDefaultEnabled"
 
@@ -937,6 +962,11 @@ def do_pin(rec, targets, labels, force=False, name=None):
         data[key] = True
 
     for cfg in targets:
+        if desktop_busy(cfg):
+            results.append({"config": cfg["name"], "ok": False, "busy": True, "message":
+                            "%s: не записал, потому что %s. Отправь в любой чат или сессию Code приложения: select_browser deviceId %s"
+                            % (cfg["name"], DESKTOP_BUSY, rec["device_id"])})
+            continue
         if account_mismatch(cfg, rec) and not force:
             results.append({"config": cfg["name"], "ok": False, "message":
                             "%s: пропустил, расширение в %s вошло в %s, а сессии этого конфига работают под %s и его не увидят"
@@ -961,6 +991,10 @@ def do_unpin(targets):
         if not cfg.get("paired_id"):
             results.append({"config": cfg["name"], "ok": True, "message": "%s: и так не закреплен" % cfg["name"]})
             continue
+        if desktop_busy(cfg):
+            results.append({"config": cfg["name"], "ok": False, "message":
+                            "%s: не снял, потому что %s. Сними, когда Claude закрыт" % (cfg["name"], DESKTOP_BUSY)})
+            continue
         holder = update_config(cfg, lambda d: d.pop("chromeExtension", None))
         if holder.get("chromeExtension"):
             results.append({"config": cfg["name"], "ok": False, "message": "%s: файл переписан другим процессом, закрепление вернулось" % cfg["name"]})
@@ -973,6 +1007,10 @@ def do_enable(targets, value):
     results = []
     for cfg in targets:
         key = enable_key(cfg)
+        if desktop_busy(cfg):
+            results.append({"config": cfg["name"], "ok": False, "message":
+                            "%s: не записал, потому что %s. Поменяй, когда Claude закрыт" % (cfg["name"], DESKTOP_BUSY)})
+            continue
         holder = update_config(cfg, lambda d: d.__setitem__(key, value))
         ok = holder.get(key) == value
         state = "включены" if value else "выключены"
@@ -1053,7 +1091,7 @@ def cmd_pin(args):
             except (UserError, subprocess.SubprocessError, OSError) as exc:
                 print("Профиль закрыт, а открыть его не вышло: %s" % exc)
         print("Новые сессии возьмут этот браузер без вопроса. В уже открытой сессии попроси: select_browser deviceId %s" % rec["device_id"])
-    elif not args.force and any("пропустил" in i["message"] for i in results):
+    if not args.force and any("пропустил" in i["message"] for i in results):
         print("Записать все равно: --force")
     return code
 
@@ -1245,9 +1283,9 @@ def browser_view(rec, host):
 
 def session_node(cfg, records, tree_email):
     if cfg["name"] == "code":
-        tree, title, sub = "app", "Code", "вкладка Code, а еще claude в терминале без профиля"
+        tree, title, sub = "terminal", "без профиля", "~/.claude.json"
     elif cfg["name"] == "desktop":
-        tree, title, sub = "app", "Чат и Cowork", ""
+        tree, title, sub = "app", "Чат, Cowork и Code", "один выбор на все приложение"
     elif cfg["name"] == "env":
         tree, title, sub = "terminal", "CLAUDE_CONFIG_DIR", cfg["path"].replace(os.path.expanduser("~"), "~", 1)
     else:
@@ -1306,10 +1344,9 @@ def ui_state(offline, scanned=None):
             "scanned_at": data.get("scanned_at"),
             "browsers": [browser_view(r, h) for r in records if r["host"] == h["name"]],
         })
-    code_cfg = next((c for c in configs if c["name"] == "code"), None)
-    app_email = (code_cfg or {}).get("email") or next((c.get("email") for c in configs if c["name"] == "desktop"), None)
+    app_email = next((c.get("email") for c in configs if c["name"] == "desktop"), None)
     nodes = [session_node(c, records, app_email) for c in configs]
-    order = {"code": 0, "desktop": 1}
+    order = {"desktop": 0, "code": 1}
     nodes.sort(key=lambda n: (n["tree"] != "app", order.get(n["id"], 2)))
     return {
         "mode": "cache" if offline else "live",
@@ -1352,6 +1389,8 @@ def api_attach(body):
     cfg = ui_config(configs, body.get("session"))
     key = body.get("profile")
     if not key:
+        if desktop_busy(cfg) and cfg.get("paired_id"):
+            raise UserError("Не отключил, потому что %s. Отключи, когда Claude закрыт" % DESKTOP_BUSY)
         res = do_unpin([cfg])[0]
         if not res["ok"]:
             raise UserError(res["message"])
@@ -1360,12 +1399,20 @@ def api_attach(body):
     code = unusable_code(cfg, rec)
     if code:
         raise UserError("Этот браузер не подойдет, потому что %s. %s" % reason_hint(code, cfg.get("email")))
-    res = do_pin(rec, [cfg], labels)[0]
-    if not res["ok"]:
-        raise UserError(res["message"])
     place = place_of(rec)
-    message = "Подключил к \"%s\"%s, новые сессии сразу откроют его" % (profile_title(rec), " " + place if place else "")
-    warn = False
+    if desktop_busy(cfg):
+        message = ("Приложение Claude запущено и держит выбор браузера в памяти, поэтому сам я его не поменяю. "
+                   "Отправь фразу в любой чат или сессию Code приложения, и оно переключится на \"%s\"%s и запомнит это"
+                   % (profile_title(rec), " " + place if place else ""))
+        warn = True
+        phrase_only = True
+    else:
+        res = do_pin(rec, [cfg], labels)[0]
+        if not res["ok"]:
+            raise UserError(res["message"])
+        message = "Подключил к \"%s\"%s, новые сессии сразу откроют его" % (profile_title(rec), " " + place if place else "")
+        warn = False
+        phrase_only = False
     if not is_open(rec):
         opened, error = open_for_ui(rec, hosts)
         if opened:
@@ -1373,7 +1420,7 @@ def api_attach(body):
         else:
             warn = True
             message += ". Профиль закрыт, а открыть его не вышло, потому что %s" % (error[:1].lower() + error[1:])
-    return {"message": message, "warn": warn, "device_id": rec["device_id"], "label": profile_title(rec)}
+    return {"message": message, "warn": warn, "device_id": rec["device_id"], "label": profile_title(rec), "phrase_only": phrase_only}
 
 
 def api_open(body):
@@ -2511,7 +2558,10 @@ async function act(path, body, sess) {
     toast(r.message, r.warn ? "warn" : "");
     if (sess && body.profile && r.device_id) {
       phrase = "Переключись на браузер Chrome \"" + r.label + "\" через select_browser, deviceId " + r.device_id;
-      notice = "<span>Уже открытые сессии <b>" + esc(sess.title) + "</b> остались в прежнем браузере. Чтобы переключить такую сессию, отправь ей фразу</span>" +
+      const lead = r.phrase_only
+        ? "Приложение Claude возьмет <b>" + esc(r.label) + "</b>, когда любой его чат или сессия Code выполнит фразу"
+        : "Уже открытые сессии <b>" + esc(sess.title) + "</b> остались в прежнем браузере. Чтобы переключить такую сессию, отправь ей фразу";
+      notice = "<span>" + lead + "</span>" +
         '<span class="grow"></span><button data-copy>Скопировать фразу</button><button data-dismiss>Понятно</button>';
     }
     if (sess) selected = null;
