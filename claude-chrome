@@ -1,0 +1,1887 @@
+#!/usr/bin/env python3
+import argparse
+import glob
+import http.server
+import json
+import os
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import threading
+import time
+import webbrowser
+
+EXT_ID = "fcoeoabgfenejglbffodgkkbkcdhcgfn"
+STORE_KEYS = (
+    "bridgeDeviceId",
+    "bridgeDisplayName",
+    "bridgeDefaultDisplayName",
+    "accountUuid",
+    "tokenOrgUuid",
+    "loggedOut",
+    "lastAuthFailureReason",
+)
+CONF_DIR = os.path.expanduser(os.environ.get("CLAUDE_CHROME_HOME", "~/.config/claude-chrome"))
+HOSTS_FILE = os.path.join(CONF_DIR, "hosts.json")
+INVENTORY_FILE = os.path.join(CONF_DIR, "inventory.json")
+ALIASES_FILE = os.path.join(CONF_DIR, "aliases.json")
+BACKUP_DIR = os.path.join(CONF_DIR, "backups")
+DESKTOP_CONFIG = os.path.expanduser("~/Library/Application Support/Claude/claude_desktop_config.json")
+DEFAULT_HOSTS = {"hosts": [{"name": "local", "local": True}]}
+BROWSER_ROOTS = {
+    "darwin": [
+        ("Chrome", "~/Library/Application Support/Google/Chrome", "Google Chrome"),
+        ("Chrome Beta", "~/Library/Application Support/Google/Chrome Beta", "Google Chrome Beta"),
+        ("Chromium", "~/Library/Application Support/Chromium", "Chromium"),
+        ("Brave", "~/Library/Application Support/BraveSoftware/Brave-Browser", "Brave Browser"),
+        ("Edge", "~/Library/Application Support/Microsoft Edge", "Microsoft Edge"),
+        ("Arc", "~/Library/Application Support/Arc/User Data", "Arc"),
+        ("Vivaldi", "~/Library/Application Support/Vivaldi", "Vivaldi"),
+    ],
+    "win32": [
+        ("Chrome", "%LOCALAPPDATA%\\Google\\Chrome\\User Data", "chrome"),
+        ("Brave", "%LOCALAPPDATA%\\BraveSoftware\\Brave-Browser\\User Data", "brave"),
+        ("Edge", "%LOCALAPPDATA%\\Microsoft\\Edge\\User Data", "msedge"),
+    ],
+    "linux": [
+        ("Chrome", "~/.config/google-chrome", "google-chrome"),
+        ("Chromium", "~/.config/chromium", "chromium"),
+        ("Brave", "~/.config/BraveSoftware/Brave-Browser", "brave-browser"),
+        ("Edge", "~/.config/microsoft-edge", "microsoft-edge"),
+    ],
+}
+
+
+class UserError(Exception):
+    pass
+
+
+def varint(buf, pos):
+    result = 0
+    shift = 0
+    while True:
+        byte = buf[pos]
+        pos += 1
+        result |= (byte & 0x7F) << shift
+        if byte < 0x80:
+            return result, pos
+        shift += 7
+
+
+def snappy_decompress(data):
+    _, pos = varint(data, 0)
+    out = bytearray()
+    while pos < len(data):
+        tag = data[pos]
+        pos += 1
+        kind = tag & 3
+        if kind == 0:
+            length = tag >> 2
+            if length >= 60:
+                extra = length - 59
+                length = int.from_bytes(data[pos:pos + extra], "little")
+                pos += extra
+            length += 1
+            out += data[pos:pos + length]
+            pos += length
+            continue
+        if kind == 1:
+            length = ((tag >> 2) & 7) + 4
+            offset = ((tag >> 5) << 8) | data[pos]
+            pos += 1
+        elif kind == 2:
+            length = (tag >> 2) + 1
+            offset = int.from_bytes(data[pos:pos + 2], "little")
+            pos += 2
+        else:
+            length = (tag >> 2) + 1
+            offset = int.from_bytes(data[pos:pos + 4], "little")
+            pos += 4
+        start = len(out) - offset
+        if offset >= length:
+            out += out[start:start + length]
+        else:
+            for i in range(length):
+                out.append(out[start + i])
+    return bytes(out)
+
+
+def sst_block(data, offset, size):
+    raw = data[offset:offset + size]
+    compression = data[offset + size]
+    if compression == 0:
+        return raw
+    if compression == 1:
+        return snappy_decompress(raw)
+    raise ValueError("unsupported block compression %d" % compression)
+
+
+def sst_entries(block):
+    restarts = struct.unpack_from("<I", block, len(block) - 4)[0]
+    end = len(block) - 4 - 4 * restarts
+    pos = 0
+    last = b""
+    while pos < end:
+        shared, pos = varint(block, pos)
+        unshared, pos = varint(block, pos)
+        value_len, pos = varint(block, pos)
+        key = last[:shared] + block[pos:pos + unshared]
+        pos += unshared
+        value = block[pos:pos + value_len]
+        pos += value_len
+        last = key
+        yield key, value
+
+
+def read_sst(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    footer = data[-48:]
+    pos = 0
+    _, pos = varint(footer, pos)
+    _, pos = varint(footer, pos)
+    index_offset, pos = varint(footer, pos)
+    index_size, pos = varint(footer, pos)
+    for _, handle in sst_entries(sst_block(data, index_offset, index_size)):
+        hpos = 0
+        block_offset, hpos = varint(handle, hpos)
+        block_size, hpos = varint(handle, hpos)
+        for internal_key, value in sst_entries(sst_block(data, block_offset, block_size)):
+            tag = int.from_bytes(internal_key[-8:], "little")
+            yield internal_key[:-8], tag >> 8, tag & 0xFF, value
+
+
+def read_wal(path):
+    with open(path, "rb") as f:
+        data = f.read()
+    block_size = 32768
+    pos = 0
+    pending = b""
+    records = []
+    while pos + 7 <= len(data):
+        left = block_size - (pos % block_size)
+        if left < 7:
+            pos += left
+            continue
+        length = struct.unpack_from("<H", data, pos + 4)[0]
+        rtype = data[pos + 6]
+        if rtype == 0:
+            pos += left
+            continue
+        chunk = data[pos + 7:pos + 7 + length]
+        pos += 7 + length
+        if rtype == 1:
+            records.append(chunk)
+        elif rtype == 2:
+            pending = chunk
+        elif rtype == 3:
+            pending += chunk
+        elif rtype == 4:
+            records.append(pending + chunk)
+            pending = b""
+    for record in records:
+        if len(record) < 12:
+            continue
+        seq = int.from_bytes(record[:8], "little")
+        count = struct.unpack_from("<I", record, 8)[0]
+        pos = 12
+        try:
+            for i in range(count):
+                kind = record[pos]
+                pos += 1
+                key_len, pos = varint(record, pos)
+                key = record[pos:pos + key_len]
+                pos += key_len
+                value = None
+                if kind == 1:
+                    value_len, pos = varint(record, pos)
+                    value = record[pos:pos + value_len]
+                    pos += value_len
+                yield key, seq + i, kind, value
+        except IndexError:
+            pass
+
+
+def read_extension_store(path):
+    wanted = set(STORE_KEYS)
+    best = {}
+    files = sorted(glob.glob(os.path.join(path, "*.ldb"))) + sorted(glob.glob(os.path.join(path, "*.log")))
+    errors = []
+    for name in files:
+        reader = read_sst(name) if name.endswith(".ldb") else read_wal(name)
+        try:
+            for key, seq, kind, value in reader:
+                skey = key.decode("utf-8", "replace")
+                if skey in wanted and (skey not in best or seq > best[skey][0]):
+                    best[skey] = (seq, kind, value)
+        except (OSError, ValueError, IndexError, struct.error) as exc:
+            errors.append("%s: %s" % (os.path.basename(name), exc))
+    result = {}
+    for key, (_, kind, value) in best.items():
+        if kind != 1 or value is None:
+            continue
+        try:
+            result[key] = json.loads(value.decode("utf-8"))
+        except ValueError:
+            pass
+    return result, errors
+
+
+def load_json(path, default=None):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def platform_key():
+    if sys.platform == "darwin":
+        return "darwin"
+    if sys.platform.startswith("win"):
+        return "win32"
+    return "linux"
+
+
+def computer_name():
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True, text=True, timeout=5)
+            if out.stdout.strip():
+                return out.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return platform.node()
+
+
+def extension_setting(profile_path):
+    for name in ("Secure Preferences", "Preferences"):
+        prefs = load_json(os.path.join(profile_path, name))
+        if not isinstance(prefs, dict):
+            continue
+        setting = prefs.get("extensions", {}).get("settings", {}).get(EXT_ID)
+        if isinstance(setting, dict):
+            reasons = setting.get("disable_reasons")
+            disabled = bool(reasons) if isinstance(reasons, (list, int)) else False
+            if setting.get("state") == 0:
+                disabled = True
+            version = (setting.get("manifest") or {}).get("version")
+            return {"enabled": not disabled, "version": version}
+    return None
+
+
+def scan_local():
+    pkey = platform_key()
+    items = []
+    errors = []
+    for browser, root, app in BROWSER_ROOTS.get(pkey, []):
+        root = os.path.expanduser(os.path.expandvars(root))
+        if not os.path.isdir(root):
+            continue
+        state = load_json(os.path.join(root, "Local State"), {}) or {}
+        profile_state = state.get("profile", {}) if isinstance(state, dict) else {}
+        cache = profile_state.get("info_cache", {}) or {}
+        active = set(profile_state.get("last_active_profiles", []) or [])
+        try:
+            listed = [d for d in os.listdir(root) if d == "Default" or d.startswith("Profile ")]
+        except OSError:
+            listed = []
+        for pdir in sorted(set(list(cache.keys()) + listed), key=profile_sort_key):
+            ppath = os.path.join(root, pdir)
+            setting = extension_setting(ppath)
+            store = os.path.join(ppath, "Local Extension Settings", EXT_ID)
+            if setting is None and not os.path.isdir(os.path.join(ppath, "Extensions", EXT_ID)):
+                continue
+            data, errs = read_extension_store(store) if os.path.isdir(store) else ({}, [])
+            errors.extend("%s/%s %s" % (browser, pdir, e) for e in errs)
+            info = cache.get(pdir, {}) or {}
+            problem = data.get("lastAuthFailureReason") or ("logged_out" if data.get("loggedOut") else None)
+            items.append({
+                "browser": browser,
+                "app": app,
+                "profile_dir": pdir,
+                "profile_name": info.get("name") or "",
+                "google_user": info.get("user_name") or "",
+                "version": (setting or {}).get("version"),
+                "enabled": (setting or {}).get("enabled", True),
+                "open": pdir in active,
+                "device_id": data.get("bridgeDeviceId"),
+                "display_name": data.get("bridgeDisplayName"),
+                "default_name": data.get("bridgeDefaultDisplayName"),
+                "account_uuid": data.get("accountUuid"),
+                "org_uuid": data.get("tokenOrgUuid"),
+                "auth_problem": problem,
+            })
+    return {
+        "computer": computer_name(),
+        "platform": pkey,
+        "scanned_at": int(time.time()),
+        "browsers": items,
+        "errors": errors,
+    }
+
+
+def profile_sort_key(name):
+    if name == "Default":
+        return (0, 0, name)
+    match = re.match(r"Profile (\d+)$", name)
+    if match:
+        return (1, int(match.group(1)), name)
+    return (2, 0, name)
+
+
+def ensure_conf():
+    os.makedirs(CONF_DIR, mode=0o700, exist_ok=True)
+    if not os.path.exists(HOSTS_FILE):
+        write_json(HOSTS_FILE, DEFAULT_HOSTS)
+
+
+def load_hosts():
+    ensure_conf()
+    data = load_json(HOSTS_FILE, DEFAULT_HOSTS) or DEFAULT_HOSTS
+    hosts = data.get("hosts", [])
+    if not any(h.get("local") for h in hosts):
+        hosts.insert(0, {"name": "local", "local": True})
+    return hosts
+
+
+def write_json(path, data, mode=0o600):
+    tmp = path + ".claude-chrome.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    try:
+        mode = os.stat(path).st_mode & 0o777
+    except OSError:
+        pass
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def ssh_targets(host):
+    targets = host.get("ssh") or []
+    if isinstance(targets, str):
+        targets = [targets]
+    return targets
+
+
+def ssh_base(host, target, timeout=None):
+    cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=%d" % (timeout or host.get("timeout", 4))]
+    if host.get("identity"):
+        cmd += ["-i", os.path.expanduser(host["identity"]), "-o", "IdentitiesOnly=yes"]
+    return cmd + [target]
+
+
+def scan_remote(host):
+    with open(os.path.realpath(__file__), "rb") as f:
+        script = f.read()
+    python = host.get("python", "python3")
+    last_error = "нет адреса ssh в hosts.json"
+    for target in ssh_targets(host):
+        cmd = ssh_base(host, target) + ["%s -I - --scan-json" % python]
+        try:
+            proc = subprocess.run(cmd, input=script, capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            last_error = "%s: нет ответа за 60 с" % target
+            continue
+        if proc.returncode != 0:
+            lines = proc.stderr.decode("utf-8", "replace").strip().splitlines()
+            last_error = "%s: %s" % (target, lines[-1] if lines else "код %d" % proc.returncode)
+            continue
+        try:
+            data = json.loads(proc.stdout.decode("utf-8", "replace").strip().lstrip("﻿"))
+        except ValueError:
+            last_error = "%s: ответ не JSON" % target
+            continue
+        data["via"] = target
+        return data, None
+    return None, last_error
+
+
+def collect(offline=False, only=None):
+    hosts = load_hosts()
+    inventory = load_json(INVENTORY_FILE, {}) or {}
+    result = {}
+    for host in hosts:
+        name = host["name"]
+        if only and name not in only:
+            if name in inventory:
+                result[name] = dict(inventory[name], stale=True)
+            continue
+        if host.get("local"):
+            data = scan_local()
+            data["local"] = True
+            result[name] = data
+            continue
+        if offline:
+            if name in inventory:
+                result[name] = dict(inventory[name], stale=True)
+            continue
+        data, error = scan_remote(host)
+        if data is not None:
+            result[name] = data
+        elif name in inventory:
+            result[name] = dict(inventory[name], stale=True, error=error)
+        else:
+            result[name] = {"error": error, "browsers": [], "stale": True}
+    saved = {}
+    for name, data in result.items():
+        if data.get("stale"):
+            if name in inventory:
+                saved[name] = inventory[name]
+        else:
+            saved[name] = {k: v for k, v in data.items() if k not in ("stale", "error")}
+    ensure_conf()
+    write_json(INVENTORY_FILE, saved)
+    return hosts, result
+
+
+def load_aliases():
+    return load_json(ALIASES_FILE, {}) or {}
+
+
+def build_records(result, aliases):
+    records = []
+    for host_name, data in result.items():
+        for item in data.get("browsers", []):
+            rec = dict(item)
+            rec["host"] = host_name
+            rec["platform"] = data.get("platform")
+            rec["computer"] = data.get("computer")
+            rec["via"] = data.get("via")
+            rec["local"] = bool(data.get("local"))
+            rec["stale"] = bool(data.get("stale"))
+            rec["alias"] = aliases.get(item.get("device_id") or "", "")
+            records.append(rec)
+    return records
+
+
+def session_configs():
+    configs = []
+    seen = set()
+
+    def add(name, path, kind, note):
+        real = os.path.realpath(path)
+        if real in seen or not os.path.exists(path):
+            return
+        seen.add(real)
+        data = load_json(path, {}) or {}
+        if kind == "desktop":
+            ext = (data.get("preferences") or {}).get("chromeExtension") or {}
+            account = {}
+            default_enabled = (data.get("preferences") or {}).get("coworkBrowserToolsEnabled")
+        else:
+            ext = data.get("chromeExtension") or {}
+            account = data.get("oauthAccount") or {}
+            default_enabled = data.get("claudeInChromeDefaultEnabled")
+        configs.append({
+            "name": name,
+            "path": path,
+            "kind": kind,
+            "note": note,
+            "email": account.get("emailAddress"),
+            "account_uuid": account.get("accountUuid"),
+            "paired_id": ext.get("pairedDeviceId"),
+            "paired_name": ext.get("pairedDeviceName"),
+            "default_enabled": default_enabled,
+        })
+
+    add("code", os.path.expanduser("~/.claude.json"), "cli", "Code в десктопе и claude без CLAUDE_CONFIG_DIR")
+    env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    for path in sorted(glob.glob(os.path.expanduser("~/.claude/accounts/*/.claude.json"))):
+        add(os.path.basename(os.path.dirname(path)), path, "cli", "профиль ~/.claude/accounts")
+    if env_dir:
+        add("env", os.path.join(os.path.expanduser(env_dir), ".claude.json"), "cli", "CLAUDE_CONFIG_DIR этой оболочки")
+    add("desktop", DESKTOP_CONFIG, "desktop", "чат и Cowork приложения Claude")
+    return configs
+
+
+def account_labels(configs):
+    labels = {}
+    for cfg in configs:
+        if cfg.get("account_uuid") and cfg.get("email"):
+            labels[cfg["account_uuid"]] = cfg["email"]
+    env_uuid = os.environ.get("CLAUDE_CODE_ACCOUNT_UUID")
+    env_mail = os.environ.get("CLAUDE_CODE_USER_EMAIL")
+    if env_uuid and env_mail:
+        labels.setdefault(env_uuid, env_mail)
+    return labels
+
+
+def short(dev):
+    return (dev or "")[:8]
+
+
+def bridge_name(rec):
+    return rec.get("display_name") or rec.get("default_name") or ""
+
+
+def profile_label(rec):
+    label = "%s/%s" % (rec.get("browser"), rec.get("profile_dir"))
+    if rec.get("profile_name"):
+        label += " \"%s\"" % rec["profile_name"]
+    return label
+
+
+def where(rec):
+    return "%s %s" % (rec["host"], profile_label(rec))
+
+
+def rec_state(rec, labels):
+    notes = []
+    if not rec.get("device_id"):
+        notes.append("ни разу не подключалось к мосту")
+    if not rec.get("enabled", True):
+        notes.append("расширение выключено")
+    if rec.get("auth_problem"):
+        notes.append("нужен повторный вход в расширении (%s)" % rec["auth_problem"])
+    if not rec.get("account_uuid") and rec.get("device_id"):
+        notes.append("расширение не вошло в Claude")
+    notes.append("открыт" if rec.get("open") else "закрыт")
+    return ", ".join(notes)
+
+
+def account_of(rec, labels):
+    uuid = rec.get("account_uuid")
+    if not uuid:
+        return "-"
+    return labels.get(uuid, uuid[:8])
+
+
+def table(rows, indent="  "):
+    if not rows:
+        return
+    widths = [max(len(str(r[i])) for r in rows) for i in range(len(rows[0]))]
+    for row in rows:
+        cells = [str(c).ljust(widths[i]) for i, c in enumerate(row)]
+        print((indent + "  ".join(cells)).rstrip())
+
+
+def find_by_device(records, device_id):
+    if not device_id:
+        return []
+    return [r for r in records if r.get("device_id") == device_id]
+
+
+def native_info():
+    if sys.platform != "darwin":
+        return None
+    hosts = {}
+    for browser, root, _ in BROWSER_ROOTS["darwin"]:
+        folder = os.path.join(os.path.expanduser(root), "NativeMessagingHosts")
+        for path in glob.glob(os.path.join(folder, "com.anthropic.*.json")):
+            data = load_json(path, {}) or {}
+            name = data.get("name") or os.path.basename(path)[:-5]
+            target = data.get("path") or ""
+            exec_line = ""
+            try:
+                with open(target, "rb") as f:
+                    head = f.read(400)
+                if head.startswith(b"#!"):
+                    for line in head.decode("utf-8", "replace").splitlines():
+                        if line.strip().startswith("exec "):
+                            exec_line = line.strip()[5:]
+            except OSError:
+                pass
+            entry = hosts.setdefault(name, {"path": target, "exec": exec_line, "browsers": []})
+            entry["browsers"].append(browser)
+    sock_dir = "/tmp/claude-mcp-browser-bridge-%s" % (os.environ.get("USER") or "")
+    sockets = sorted(glob.glob(os.path.join(sock_dir, "*.sock")))
+    procs = []
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
+        for line in out.splitlines():
+            if "chrome-native-host" in line or "--chrome-native-host" in line:
+                pid, _, command = line.strip().partition(" ")
+                procs.append((pid, "Desktop" if "Claude.app" in command else "Claude Code"))
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return {"hosts": hosts, "sockets": sockets, "sock_dir": sock_dir, "processes": procs}
+
+
+def print_browsers(hosts, result, records, labels):
+    print("Браузеры с расширением Claude in Chrome")
+    for host in hosts:
+        name = host["name"]
+        data = result.get(name)
+        if data is None:
+            continue
+        head = name
+        if data.get("computer"):
+            head += " (%s)" % data["computer"]
+        if data.get("local"):
+            head += " - этот компьютер"
+        elif data.get("via"):
+            head += " - через %s" % data["via"]
+        if data.get("stale"):
+            when = data.get("scanned_at")
+            stamp = time.strftime("%d.%m %H:%M", time.localtime(when)) if when else "никогда"
+            if data.get("error"):
+                head += " - сейчас недоступен (%s), данные скана от %s" % (data["error"], stamp)
+            else:
+                head += " - из кэша, скан от %s" % stamp
+        print("\n" + head)
+        rows = [("device", "имя на мосту", "алиас", "профиль", "Google", "Claude", "версия", "состояние")]
+        for rec in [r for r in records if r["host"] == name]:
+            rows.append((
+                short(rec.get("device_id")) or "-",
+                bridge_name(rec) or "-",
+                rec.get("alias") or "-",
+                profile_label(rec),
+                rec.get("google_user") or "-",
+                account_of(rec, labels),
+                rec.get("version") or "-",
+                rec_state(rec, labels),
+            ))
+        if len(rows) == 1:
+            print("  расширение не найдено ни в одном профиле")
+        else:
+            table(rows)
+        for err in data.get("errors") or []:
+            print("  ошибка чтения: %s" % err)
+
+
+def rec_key(rec):
+    return "%s|%s|%s" % (rec["host"], rec["browser"], rec["profile_dir"])
+
+
+def account_mismatch(cfg, rec):
+    return bool(cfg.get("account_uuid") and rec.get("account_uuid") and cfg["account_uuid"] != rec["account_uuid"])
+
+
+def session_view(cfg, records, labels):
+    view = {
+        "name": cfg["name"],
+        "kind": cfg["kind"],
+        "note": cfg["note"],
+        "path": cfg["path"].replace(os.path.expanduser("~"), "~", 1),
+        "email": cfg.get("email"),
+        "account_uuid": cfg.get("account_uuid"),
+        "account": cfg.get("email") or ("аккаунт приложения" if cfg["kind"] == "desktop" else "-"),
+        "paired_id": cfg.get("paired_id"),
+        "paired_name": cfg.get("paired_name"),
+        "default_enabled": bool(cfg.get("default_enabled")),
+        "target_key": None,
+        "target_where": None,
+        "problems": [],
+    }
+    if not cfg.get("paired_id"):
+        return view
+    found = find_by_device(records, cfg["paired_id"])
+    if not found:
+        view["problems"].append("нет в инвентаре, браузер переустановлен или на неизвестном компьютере")
+        return view
+    rec = found[0]
+    view["target_key"] = rec_key(rec)
+    view["target_where"] = where(rec)
+    if account_mismatch(cfg, rec):
+        view["problems"].append("расширение в аккаунте %s, сессия его не увидит" % account_of(rec, labels))
+    if rec.get("auth_problem"):
+        view["problems"].append("в расширении нужен повторный вход")
+    if not rec.get("open"):
+        view["problems"].append("профиль закрыт")
+    return view
+
+
+def print_sessions(configs, records, labels):
+    print("\nСессии: какой браузер возьмет новая сессия без вопроса")
+    rows = [("конфиг", "аккаунт сессии", "закреплен", "куда ведет")]
+    for cfg in configs:
+        view = session_view(cfg, records, labels)
+        if not view["paired_id"]:
+            rows.append((view["name"], view["account"], "нет", "новая сессия спросит, какой браузер взять"))
+            continue
+        pinned = "%s \"%s\"" % (short(view["paired_id"]), view.get("paired_name") or "")
+        target = view["target_where"] or ""
+        if view["problems"]:
+            target = (target + " (%s)" % "; ".join(view["problems"])).strip()
+        rows.append((view["name"], view["account"], pinned, target))
+    table(rows)
+    print("  Уже открытая сессия держит выбор в памяти, его меняет только select_browser внутри нее")
+
+
+def print_native(info):
+    if not info:
+        return
+    print("\nЛокальный канал (native messaging)")
+    for name, entry in sorted(info["hosts"].items()):
+        target = entry["path"]
+        if entry.get("exec"):
+            target += " -> " + entry["exec"]
+        print("  %s: %s [%s]" % (NATIVE_LABELS.get(name, name), target, ", ".join(entry["browsers"])))
+    print("  Расширение сначала стучится в Desktop, Claude Code берет только если Desktop не ответил")
+    kinds = {}
+    for _, kind in info["processes"]:
+        kinds[kind] = kinds.get(kind, 0) + 1
+    procs = ", ".join("%s %d" % (k, v) for k, v in sorted(kinds.items())) or "нет"
+    print("  Запущено native host: %s, сокетов в %s: %d" % (procs, info["sock_dir"], len(info["sockets"])))
+
+
+NATIVE_LABELS = {
+    "com.anthropic.claude_browser_extension": "Desktop",
+    "com.anthropic.claude_code_browser_extension": "Claude Code",
+}
+
+
+def load_world(offline=True, only=None):
+    hosts, result = collect(offline=offline, only=only)
+    records = build_records(result, load_aliases())
+    configs = session_configs()
+    labels = account_labels(configs)
+    return hosts, result, records, configs, labels
+
+
+def current_session_account(configs, override=None):
+    if override:
+        return override
+    if os.environ.get("CLAUDE_CODE_ACCOUNT_UUID"):
+        return os.environ["CLAUDE_CODE_ACCOUNT_UUID"]
+    return next((c.get("account_uuid") for c in configs if c["name"] == "code"), None)
+
+
+def cmd_status(args):
+    hosts, result, records, configs, labels = load_world(offline=args.offline, only=args.host)
+    if args.json:
+        print(json.dumps({"hosts": result, "sessions": configs, "native": native_info()}, ensure_ascii=False, indent=2))
+        return 0
+    print_browsers(hosts, result, records, labels)
+    print_sessions(configs, records, labels)
+    print_native(native_info())
+    return 0
+
+
+def match_target(query, records, need_device=True):
+    q = query.strip()
+    ql = q.lower()
+    with_dev = [r for r in records if r.get("device_id") or not need_device]
+    exact = [r for r in with_dev if (r.get("device_id") or "").lower() == ql]
+    if exact:
+        return exact
+    if re.fullmatch(r"[0-9a-f-]{4,36}", ql):
+        pref = [r for r in with_dev if (r.get("device_id") or "").lower().startswith(ql)]
+        if pref:
+            return pref
+    alias = [r for r in with_dev if (r.get("alias") or "").lower() == ql]
+    if alias:
+        return alias
+    host_part, sep, rest = q.partition(":")
+    if sep:
+        pool = [r for r in with_dev if r["host"].lower() == host_part.lower()]
+        rl = rest.lower()
+    else:
+        pool = with_dev
+        rl = ql
+    fields = ("profile_dir", "profile_name", "google_user", "display_name", "default_name")
+    hits = [r for r in pool if any((r.get(f) or "").lower() == rl for f in fields)]
+    if not hits and "/" in rl:
+        br, _, pd = rl.partition("/")
+        hits = [r for r in pool if r.get("browser", "").lower() == br and r.get("profile_dir", "").lower() == pd]
+    if not hits and sep and not rl:
+        hits = pool
+    return hits
+
+
+def pick_one(query, records, need_device=True):
+    hits = match_target(query, records, need_device)
+    uniq = {}
+    for r in hits:
+        uniq.setdefault(rec_key(r), r)
+    hits = list(uniq.values())
+    if not hits:
+        raise UserError("Не нашел браузер по \"%s\". Посмотри claude-chrome status, цель можно задать device, алиасом, Google-почтой, именем профиля или хост:профиль" % query)
+    if len(hits) > 1:
+        lines = ["Под \"%s\" подходит несколько браузеров, уточни:" % query]
+        for r in hits:
+            lines.append("  %s  %s  %s" % (short(r.get("device_id")), where(r), r.get("google_user") or ""))
+        raise UserError("\n".join(lines))
+    return hits[0]
+
+
+def selected_configs(configs, names, all_flag):
+    if all_flag:
+        return [c for c in configs]
+    if not names:
+        env_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+        if env_dir:
+            path = os.path.realpath(os.path.join(os.path.expanduser(env_dir), ".claude.json"))
+            for c in configs:
+                if os.path.realpath(c["path"]) == path:
+                    return [c]
+        names = ["code"]
+    picked = []
+    for n in names:
+        found = [c for c in configs if c["name"] == n]
+        if not found:
+            raise UserError("Нет конфига сессий \"%s\". Есть: %s" % (n, ", ".join(c["name"] for c in configs)))
+        picked.extend(found)
+    return picked
+
+
+def backup(cfg):
+    os.makedirs(BACKUP_DIR, mode=0o700, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    prefix = "%s-%s" % (cfg["name"], os.path.basename(cfg["path"]).lstrip("."))
+    dest = os.path.join(BACKUP_DIR, "%s.%s" % (prefix, stamp))
+    shutil.copy2(cfg["path"], dest)
+    old = sorted(glob.glob(os.path.join(BACKUP_DIR, prefix + ".*")))
+    for extra in old[:-10]:
+        try:
+            os.remove(extra)
+        except OSError:
+            pass
+    return dest
+
+
+def update_config(cfg, mutate):
+    path = cfg["path"]
+    data = load_json(path)
+    if not isinstance(data, dict):
+        raise UserError("Не смог прочитать %s" % path)
+    backup(cfg)
+    if cfg["kind"] == "desktop":
+        prefs = data.setdefault("preferences", {})
+        mutate(prefs)
+    else:
+        mutate(data)
+    write_json(path, data)
+    time.sleep(1.5)
+    again = load_json(path, {}) or {}
+    holder = (again.get("preferences") or {}) if cfg["kind"] == "desktop" else again
+    return holder
+
+
+def do_pin(rec, targets, labels, force=False, name=None):
+    if not rec.get("device_id"):
+        raise UserError("%s еще не выходил на мост, закреплять нечего" % where(rec))
+    name = name or rec.get("alias") or bridge_name(rec) or rec["profile_dir"]
+    value = {"pairedDeviceId": rec["device_id"], "pairedDeviceName": name}
+    results = []
+    for cfg in targets:
+        if account_mismatch(cfg, rec) and not force:
+            results.append({"config": cfg["name"], "ok": False, "message":
+                            "%s: пропустил, расширение в %s вошло в %s, а сессии этого конфига работают под %s и его не увидят"
+                            % (cfg["name"], where(rec), account_of(rec, labels), cfg.get("email"))})
+            continue
+        holder = update_config(cfg, lambda d: d.__setitem__("chromeExtension", dict(value)))
+        got = (holder.get("chromeExtension") or {}).get("pairedDeviceId")
+        if got == rec["device_id"]:
+            results.append({"config": cfg["name"], "ok": True, "message":
+                            "%s: закрепил %s \"%s\" (%s)" % (cfg["name"], short(rec["device_id"]), name, where(rec))})
+        else:
+            results.append({"config": cfg["name"], "ok": False, "message":
+                            "%s: записал, но файл уже переписан другим процессом, сейчас там %s. Повтори, когда приложение или сессии не пишут конфиг"
+                            % (cfg["name"], got)})
+    return results
+
+
+def do_unpin(targets):
+    results = []
+    for cfg in targets:
+        if not cfg.get("paired_id"):
+            results.append({"config": cfg["name"], "ok": True, "message": "%s: и так не закреплен" % cfg["name"]})
+            continue
+        holder = update_config(cfg, lambda d: d.pop("chromeExtension", None))
+        if holder.get("chromeExtension"):
+            results.append({"config": cfg["name"], "ok": False, "message": "%s: файл переписан другим процессом, закрепление вернулось" % cfg["name"]})
+        else:
+            results.append({"config": cfg["name"], "ok": True, "message": "%s: снял закрепление, новая сессия спросит, какой браузер взять" % cfg["name"]})
+    return results
+
+
+def do_enable(targets, value):
+    results = []
+    for cfg in targets:
+        key = "coworkBrowserToolsEnabled" if cfg["kind"] == "desktop" else "claudeInChromeDefaultEnabled"
+        holder = update_config(cfg, lambda d: d.__setitem__(key, value))
+        ok = holder.get(key) == value
+        state = "включены" if value else "выключены"
+        results.append({"config": cfg["name"], "ok": ok, "message": "%s: инструменты Chrome по умолчанию %s%s"
+                        % (cfg["name"], state, "" if ok else ", но файл переписан другим процессом")})
+    return results
+
+
+def open_command(rec, host, url):
+    if url and not re.match(r"https?://", url):
+        raise UserError("Адрес должен начинаться с http:// или https://")
+    plat = rec.get("platform")
+    flag = "--profile-directory=%s" % rec["profile_dir"]
+    extra = [url] if url else []
+    if plat == "darwin":
+        return ["open", "-na", rec["app"], "--args", flag] + extra
+    if plat == "linux":
+        return [rec["app"], flag] + extra
+    if plat == "win32" and host.get("local"):
+        return ["cmd", "/c", "start", "", rec["app"], flag] + extra
+    raise UserError("На %s окно через ssh не откроется (Windows запускает его в невидимой сессии), открой профиль %s руками"
+                    % (rec["host"], profile_label(rec)))
+
+
+def can_open(rec, host):
+    try:
+        open_command(rec, host, None)
+        return True
+    except UserError:
+        return False
+
+
+def do_open(rec, hosts, url=None, dry_run=False):
+    host = next((h for h in hosts if h["name"] == rec["host"]), {})
+    cmd = open_command(rec, host, url)
+    if dry_run:
+        prefix = "" if host.get("local") else "ssh %s " % (rec.get("via") or (ssh_targets(host) or ["?"])[0])
+        return prefix + shlex.join(cmd)
+    if host.get("local"):
+        if rec.get("platform") == "linux":
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            subprocess.run(cmd, check=True)
+    else:
+        target = rec.get("via") or (ssh_targets(host) or [None])[0]
+        if not target:
+            raise UserError("Нет адреса ssh для %s" % rec["host"])
+        proc = subprocess.run(ssh_base(host, target) + [shlex.join(cmd)], capture_output=True, text=True, timeout=30)
+        if proc.returncode != 0:
+            raise UserError("%s: %s" % (target, proc.stderr.strip() or "код %d" % proc.returncode))
+    if rec.get("device_id"):
+        return "Открыл %s, через несколько секунд расширение подключится к мосту как %s" % (where(rec), short(rec["device_id"]))
+    return "Открыл %s. Расширение там еще не выходило на мост, войди в нем в Claude, потом статус покажет его device" % where(rec)
+
+
+def do_alias(rec, name):
+    if not rec.get("device_id"):
+        raise UserError("%s еще не выходил на мост, имя привязать не к чему" % where(rec))
+    aliases = load_aliases()
+    if name:
+        aliases[rec["device_id"]] = name
+        message = "%s теперь \"%s\" (%s)" % (short(rec["device_id"]), name, where(rec))
+    else:
+        aliases.pop(rec["device_id"], None)
+        message = "Убрал имя у %s" % where(rec)
+    ensure_conf()
+    write_json(ALIASES_FILE, aliases)
+    return message
+
+
+def print_results(results):
+    for item in results:
+        print(item["message"])
+    return 0 if results and all(i["ok"] for i in results) else 1
+
+
+def cmd_pin(args):
+    hosts, result, records, configs, labels = load_world()
+    rec = pick_one(args.target, records)
+    results = do_pin(rec, selected_configs(configs, args.to, args.all), labels, args.force, args.name)
+    code = print_results(results)
+    if any(i["ok"] for i in results):
+        if not rec.get("open"):
+            print("Профиль сейчас закрыт, сессия увидит браузер после claude-chrome open %s" % short(rec["device_id"]))
+        print("Новые сессии возьмут этот браузер без вопроса. В уже открытой сессии попроси: select_browser deviceId %s" % rec["device_id"])
+    elif not args.force and any("пропустил" in i["message"] for i in results):
+        print("Записать все равно: --force")
+    return code
+
+
+def cmd_unpin(args):
+    configs = session_configs()
+    return print_results(do_unpin(selected_configs(configs, args.to, args.all)))
+
+
+def cmd_enable(args, value):
+    configs = session_configs()
+    return print_results(do_enable(selected_configs(configs, args.to, args.all), value))
+
+
+def cmd_open(args):
+    hosts, result, records, configs, labels = load_world()
+    rec = pick_one(args.target, records, need_device=False)
+    print(do_open(rec, hosts, args.url, args.dry_run))
+    return 0
+
+
+def parse_live(text):
+    start = text.find("[")
+    if start < 0:
+        raise UserError("Во входе нет JSON-списка браузеров, вставь вывод list_connected_browsers")
+    try:
+        items, _ = json.JSONDecoder().raw_decode(text[start:])
+    except ValueError:
+        raise UserError("Не разобрал JSON-список браузеров, вставь вывод list_connected_browsers целиком")
+    if not isinstance(items, list):
+        raise UserError("Ожидал список браузеров")
+    return [i for i in items if isinstance(i, dict)]
+
+
+def resolve_live(live, records, configs, labels, session_uuid):
+    pins = {}
+    for cfg in configs:
+        if cfg.get("paired_id"):
+            pins.setdefault(cfg["paired_id"], []).append(cfg["name"])
+    rows = []
+    live_ids = set()
+    for item in live:
+        dev = item.get("deviceId")
+        live_ids.add(dev)
+        found = find_by_device(records, dev)
+        rec = found[0] if found else None
+        rows.append({
+            "name": item.get("name") or "-",
+            "device_id": dev,
+            "on_this_computer": bool(item.get("onThisComputer")),
+            "in_use": bool(item.get("inUse")),
+            "os": item.get("osPlatform"),
+            "key": rec_key(rec) if rec else None,
+            "where": where(rec) if rec else None,
+            "google_user": rec.get("google_user") if rec else None,
+            "account": account_of(rec, labels) if rec else None,
+            "pinned_in": pins.get(dev, []),
+        })
+    missing = []
+    for rec in records:
+        if not rec.get("device_id") or rec["device_id"] in live_ids or not rec.get("enabled", True):
+            continue
+        if session_uuid and rec.get("account_uuid") and rec["account_uuid"] != session_uuid:
+            reason = "расширение в другом аккаунте Claude, мост показывает его только сессиям %s" % account_of(rec, labels)
+        elif rec.get("open") and not rec.get("auth_problem"):
+            reason = "профиль открыт, но расширение не на мосту, открой его панель или перезапусти профиль"
+        else:
+            reason = rec_state(rec, labels)
+        missing.append({
+            "key": rec_key(rec),
+            "device_id": rec["device_id"],
+            "where": where(rec),
+            "google_user": rec.get("google_user"),
+            "account": account_of(rec, labels),
+            "reason": reason,
+        })
+    return {"live": rows, "missing": missing}
+
+
+def cmd_resolve(args):
+    text = open(args.file, encoding="utf-8").read() if args.file else sys.stdin.read()
+    live = parse_live(text)
+    hosts, result, records, configs, labels = load_world(offline=args.offline)
+    data = resolve_live(live, records, configs, labels, current_session_account(configs, args.account))
+    rows = [("на мосту", "device", "здесь", "где на самом деле", "Google", "Claude", "закреплен в")]
+    for row in data["live"]:
+        here = "да" if row["on_this_computer"] else "-"
+        if row["in_use"]:
+            here = "да, в работе" if row["on_this_computer"] else "в работе"
+        place = row["where"] or "неизвестно, добавь компьютер в %s" % HOSTS_FILE
+        rows.append((row["name"], short(row["device_id"]), here, place, row["google_user"] or "-",
+                     row["account"] or "-", ", ".join(row["pinned_in"]) or "-"))
+    print("Подключены к мосту сейчас")
+    table(rows)
+    if data["missing"]:
+        print("\nЕсть в инвентаре, но этой сессии на мосту не видны (claude-chrome open <device>, чтобы подключить)")
+        rows = [("device", "где", "Google", "Claude", "почему")]
+        for row in data["missing"]:
+            rows.append((short(row["device_id"]), row["where"], row["google_user"] or "-", row["account"], row["reason"]))
+        table(rows)
+    return 0
+
+
+def cmd_alias(args):
+    hosts, result, records, configs, labels = load_world()
+    rec = pick_one(args.target, records)
+    if not args.remove and not args.name:
+        raise UserError("Укажи имя алиаса")
+    print(do_alias(rec, "" if args.remove else args.name))
+    return 0
+
+
+def cmd_hosts(args):
+    ensure_conf()
+    print(HOSTS_FILE)
+    print(json.dumps(load_json(HOSTS_FILE, DEFAULT_HOSTS), ensure_ascii=False, indent=2))
+    return 0
+
+
+def ui_state(offline):
+    hosts, result, records, configs, labels = load_world(offline=offline)
+    session_uuid = current_session_account(configs)
+    host_map = {h["name"]: h for h in hosts}
+    host_list = []
+    for h in hosts:
+        data = result.get(h["name"])
+        if data is None:
+            continue
+        host_list.append({
+            "name": h["name"],
+            "computer": data.get("computer"),
+            "local": bool(data.get("local")),
+            "via": data.get("via") or ", ".join(ssh_targets(h)),
+            "platform": data.get("platform"),
+            "stale": bool(data.get("stale")),
+            "error": data.get("error"),
+            "scanned_at": data.get("scanned_at"),
+            "errors": data.get("errors") or [],
+        })
+    pins = {}
+    for cfg in configs:
+        if cfg.get("paired_id"):
+            pins.setdefault(cfg["paired_id"], []).append(cfg["name"])
+    recs = []
+    for r in records:
+        recs.append({
+            "key": rec_key(r),
+            "host": r["host"],
+            "browser": r.get("browser"),
+            "profile_dir": r.get("profile_dir"),
+            "profile_name": r.get("profile_name"),
+            "google_user": r.get("google_user"),
+            "version": r.get("version"),
+            "enabled": r.get("enabled", True),
+            "open": bool(r.get("open")),
+            "device_id": r.get("device_id"),
+            "bridge_name": bridge_name(r),
+            "display_name": r.get("display_name"),
+            "alias": r.get("alias"),
+            "account_uuid": r.get("account_uuid"),
+            "account_label": account_of(r, labels) if r.get("account_uuid") else None,
+            "other_account": bool(session_uuid and r.get("account_uuid") and r["account_uuid"] != session_uuid),
+            "auth_problem": r.get("auth_problem"),
+            "stale": bool(r.get("stale")),
+            "local": bool(r.get("local")),
+            "where": where(r),
+            "can_open": can_open(r, host_map.get(r["host"], {})),
+            "pinned_in": pins.get(r.get("device_id") or "", []),
+        })
+    native = native_info()
+    if native:
+        native = {
+            "hosts": [{"name": NATIVE_LABELS.get(k, k), "id": k, "path": v["path"], "exec": v.get("exec"), "browsers": v["browsers"]}
+                      for k, v in sorted(native["hosts"].items())],
+            "sock_dir": native["sock_dir"],
+            "sockets": len(native["sockets"]),
+            "processes": [{"pid": p, "kind": k} for p, k in native["processes"]],
+        }
+    return {
+        "mode": "cache" if offline else "live",
+        "generated_at": int(time.time()),
+        "session_account": session_uuid,
+        "session_account_label": labels.get(session_uuid or "", session_uuid),
+        "hosts": host_list,
+        "records": recs,
+        "sessions": [session_view(c, records, labels) for c in configs],
+        "native": native,
+        "paths": {
+            "hosts": HOSTS_FILE.replace(os.path.expanduser("~"), "~", 1),
+            "backups": BACKUP_DIR.replace(os.path.expanduser("~"), "~", 1),
+        },
+    }
+
+
+def ui_find(records, key):
+    for r in records:
+        if rec_key(r) == key:
+            return r
+    raise UserError("Браузер не найден, обнови страницу")
+
+
+def ui_configs(configs, names):
+    if not isinstance(names, list) or not names:
+        raise UserError("Не выбран конфиг сессий")
+    picked = [c for c in configs if c["name"] in names]
+    if not picked:
+        raise UserError("Нет такого конфига сессий, обнови страницу")
+    return picked
+
+
+def api_pin(body):
+    hosts, result, records, configs, labels = load_world()
+    rec = ui_find(records, body.get("key"))
+    return {"results": do_pin(rec, ui_configs(configs, body.get("configs")), labels)}
+
+
+def api_unpin(body):
+    configs = session_configs()
+    return {"results": do_unpin(ui_configs(configs, body.get("configs")))}
+
+
+def api_enable(body):
+    configs = session_configs()
+    return {"results": do_enable(ui_configs(configs, body.get("configs")), bool(body.get("value")))}
+
+
+def api_open(body):
+    hosts, result, records, configs, labels = load_world()
+    rec = ui_find(records, body.get("key"))
+    url = (body.get("url") or "").strip() or None
+    return {"results": [{"ok": True, "message": do_open(rec, hosts, url)}]}
+
+
+def api_alias(body):
+    hosts, result, records, configs, labels = load_world()
+    rec = ui_find(records, body.get("key"))
+    name = str(body.get("name") or "").strip()[:60]
+    return {"results": [{"ok": True, "message": do_alias(rec, name)}]}
+
+
+def api_resolve(body):
+    live = parse_live(str(body.get("text") or ""))
+    hosts, result, records, configs, labels = load_world()
+    return resolve_live(live, records, configs, labels, current_session_account(configs))
+
+
+UI_ACTIONS = {
+    "/api/pin": api_pin,
+    "/api/unpin": api_unpin,
+    "/api/enable": api_enable,
+    "/api/open": api_open,
+    "/api/alias": api_alias,
+    "/api/resolve": api_resolve,
+}
+UI_LOCK = threading.Lock()
+
+
+class UiHandler(http.server.BaseHTTPRequestHandler):
+    server_version = "claude-chrome"
+    sys_version = ""
+
+    def log_message(self, fmt, *args):
+        return
+
+    def reply(self, code, payload, ctype="application/json; charset=utf-8", extra=None):
+        body = payload if isinstance(payload, bytes) else json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        for key, value in (extra or {}).items():
+            self.send_header(key, value)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def guard(self, api):
+        allowed = self.server.allowed_hosts
+        if self.headers.get("Host", "") not in allowed:
+            self.reply(403, {"error": "Запрос с чужим Host"})
+            return False
+        origin = self.headers.get("Origin")
+        if origin and not (origin.startswith("http://") and origin[7:] in allowed):
+            self.reply(403, {"error": "Запрос с чужой страницы"})
+            return False
+        if api and self.headers.get("X-Claude-Chrome") != "1":
+            self.reply(403, {"error": "Нет заголовка X-Claude-Chrome"})
+            return False
+        return True
+
+    def run_api(self, fn):
+        try:
+            with UI_LOCK:
+                payload = fn()
+            self.reply(200, payload)
+        except UserError as exc:
+            self.reply(400, {"error": str(exc)})
+        except Exception as exc:
+            self.reply(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        if path == "/":
+            if not self.guard(False):
+                return
+            nonce = secrets.token_urlsafe(18)
+            html = UI_HTML.replace("{{NONCE}}", nonce).encode("utf-8")
+            csp = ("default-src 'none'; script-src 'nonce-%s'; style-src 'nonce-%s'; connect-src 'self'; "
+                   "img-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'") % (nonce, nonce)
+            self.reply(200, html, "text/html; charset=utf-8", {"Content-Security-Policy": csp})
+            return
+        if path == "/api/state":
+            if not self.guard(True):
+                return
+            live = "live=1" in query.split("&")
+            self.run_api(lambda: ui_state(offline=not live))
+            return
+        self.reply(404, {"error": "Нет такого адреса"})
+
+    def do_POST(self):
+        if not self.guard(True):
+            return
+        handler = UI_ACTIONS.get(self.path)
+        if handler is None:
+            self.reply(404, {"error": "Нет такого действия"})
+            return
+        if not (self.headers.get("Content-Type") or "").startswith("application/json"):
+            self.reply(415, {"error": "Нужен application/json"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length < 0 or length > 1000000:
+            self.reply(413, {"error": "Слишком большой запрос"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+        except ValueError:
+            self.reply(400, {"error": "Тело не JSON"})
+            return
+        if not isinstance(body, dict):
+            self.reply(400, {"error": "Тело должно быть объектом"})
+            return
+        self.run_api(lambda: handler(body))
+
+
+def cmd_ui(args):
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), UiHandler)
+    server.daemon_threads = True
+    port = server.server_address[1]
+    server.allowed_hosts = {"127.0.0.1:%d" % port, "localhost:%d" % port}
+    url = "http://127.0.0.1:%d/" % port
+    print("Интерфейс claude-chrome: %s (Ctrl+C, чтобы остановить)" % url, flush=True)
+    if not args.no_open:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+def build_parser():
+    p = argparse.ArgumentParser(
+        prog="claude-chrome",
+        description="Какой сессией, каким браузером и на каком компьютере работает Claude in Chrome",
+    )
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("status", help="браузеры по компьютерам, закрепления сессий, локальный канал")
+    s.add_argument("--offline", action="store_true", help="не ходить по ssh, удаленные из кэша")
+    s.add_argument("--host", action="append", help="сканировать только этот компьютер из hosts.json")
+    s.add_argument("--json", action="store_true")
+    r = sub.add_parser("resolve", help="расшифровать вывод list_connected_browsers: Browser N -> компьютер и профиль")
+    r.add_argument("file", nargs="?", help="файл с выводом, иначе stdin")
+    r.add_argument("--offline", action="store_true")
+    r.add_argument("--account", help="accountUuid сессии, из которой взят список (по умолчанию текущая)")
+    for name, helptext in (("pin", "закрепить браузер за новыми сессиями"), ("unpin", "снять закрепление")):
+        c = sub.add_parser(name, help=helptext)
+        if name == "pin":
+            c.add_argument("target", help="device, алиас, Google-почта, имя профиля или хост:профиль")
+            c.add_argument("--name", help="имя, которое запишется рядом с device")
+            c.add_argument("--force", action="store_true", help="записать, даже если аккаунты расширения и сессии разные")
+        c.add_argument("--to", action="append", help="конфиг сессий: code, desktop, имя папки в ~/.claude/accounts (по умолчанию code)")
+        c.add_argument("--all", action="store_true", help="во все конфиги")
+    for name, helptext in (("enable", "включить инструменты Chrome по умолчанию"), ("disable", "выключить инструменты Chrome по умолчанию")):
+        c = sub.add_parser(name, help=helptext)
+        c.add_argument("--to", action="append")
+        c.add_argument("--all", action="store_true")
+    o = sub.add_parser("open", help="открыть окно нужного профиля на нужном компьютере, чтобы он вышел на мост")
+    o.add_argument("target")
+    o.add_argument("url", nargs="?")
+    o.add_argument("--dry-run", action="store_true", help="только показать команду")
+    a = sub.add_parser("alias", help="свое имя для браузера, работает в выводе и как цель")
+    a.add_argument("target")
+    a.add_argument("name", nargs="?")
+    a.add_argument("--rm", dest="remove", action="store_true")
+    sub.add_parser("hosts", help="показать hosts.json со списком компьютеров")
+    u = sub.add_parser("ui", help="веб-интерфейс на 127.0.0.1")
+    u.add_argument("--port", type=int, default=8765, help="порт, 0 = любой свободный (по умолчанию 8765)")
+    u.add_argument("--no-open", action="store_true", help="не открывать браузер")
+    return p
+
+
+COMMANDS = {
+    "status": cmd_status,
+    "resolve": cmd_resolve,
+    "pin": cmd_pin,
+    "unpin": cmd_unpin,
+    "enable": lambda a: cmd_enable(a, True),
+    "disable": lambda a: cmd_enable(a, False),
+    "open": cmd_open,
+    "alias": cmd_alias,
+    "hosts": cmd_hosts,
+    "ui": cmd_ui,
+}
+
+
+def main(argv):
+    if argv and argv[0] == "--scan-json":
+        sys.stdout.write(json.dumps(scan_local(), ensure_ascii=True))
+        return 0
+    args = build_parser().parse_args(argv)
+    if args.cmd is None:
+        args = build_parser().parse_args(["status"] + argv)
+    try:
+        return COMMANDS[args.cmd](args)
+    except UserError as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+UI_HTML = r"""<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claude in Chrome: подключения</title>
+<style nonce="{{NONCE}}">
+:root {
+  --bg: #f5f5f2; --card: #ffffff; --text: #1c1c1a; --muted: #6d6c66; --line: #e4e3dd;
+  --accent: #2d6ad6; --accent-weak: #e9f0fc; --ok: #1d7448; --ok-weak: #e2f3e9;
+  --warn: #9a5800; --warn-weak: #fcf0da; --err: #b0281f; --err-weak: #fbe7e5;
+  --chip: #efeee9; --shadow: 0 1px 2px rgba(0,0,0,.04), 0 2px 8px rgba(0,0,0,.04); --on-accent: #ffffff;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151514; --card: #1e1e1c; --text: #ecebe5; --muted: #a2a19a; --line: #32322e;
+    --accent: #7ea8ff; --accent-weak: #1d2940; --ok: #72d39f; --ok-weak: #163020;
+    --warn: #f1b65a; --warn-weak: #382a13; --err: #ff8f85; --err-weak: #3b1b19;
+    --chip: #2a2a27; --shadow: none; --on-accent: #0e1626;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header { position: sticky; top: 0; z-index: 5; background: color-mix(in srgb, var(--bg) 88%, transparent); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); }
+.bar { max-width: 1240px; margin: 0 auto; padding: 14px 24px; display: flex; align-items: center; gap: 16px; }
+.bar h1 { font-size: 17px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+.bar .sub { color: var(--muted); font-size: 13px; }
+.bar .grow { flex: 1; }
+.scan { color: var(--muted); font-size: 12.5px; display: flex; align-items: center; gap: 8px; }
+.spinner { width: 12px; height: 12px; border-radius: 50%; border: 2px solid var(--line); border-top-color: var(--accent); animation: spin .8s linear infinite; display: none; }
+.busy .spinner { display: inline-block; }
+@keyframes spin { to { transform: rotate(360deg); } }
+main { max-width: 1240px; margin: 0 auto; padding: 8px 24px 64px; }
+section { margin-top: 28px; }
+h2 { font-size: 15px; margin: 0 0 4px; font-weight: 650; }
+.lead { color: var(--muted); margin: 0 0 14px; max-width: 900px; }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 14px; }
+.card { background: var(--card); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow); }
+.session { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.session .top { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.session .top b { font-size: 15px; }
+.session .path { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
+.label { font-size: 11.5px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 3px; }
+.pin { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.pin .none { color: var(--muted); }
+.row { display: flex; gap: 8px; align-items: center; }
+.row select { flex: 1; min-width: 0; }
+select, input[type=text], textarea { font: inherit; color: var(--text); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; padding: 7px 9px; }
+textarea { width: 100%; min-height: 96px; font-family: var(--mono); font-size: 12px; resize: vertical; }
+select:focus, input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: -1px; }
+button { font: inherit; border: 1px solid var(--line); background: var(--card); color: var(--text); border-radius: 8px; padding: 6px 12px; cursor: pointer; white-space: nowrap; }
+button:hover:not(:disabled) { border-color: var(--muted); }
+button:disabled { opacity: .45; cursor: default; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 550; }
+button.primary:hover:not(:disabled) { filter: brightness(1.08); border-color: var(--accent); }
+button.armed { background: var(--warn-weak); border-color: var(--warn); color: var(--warn); }
+button.small { padding: 3px 9px; font-size: 12.5px; }
+button.link { border: 0; background: none; padding: 0; color: var(--accent); font-family: var(--mono); font-size: 12px; }
+.switch { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; cursor: pointer; user-select: none; }
+.switch input { width: 16px; height: 16px; accent-color: var(--accent); }
+.chip { display: inline-flex; align-items: center; gap: 4px; background: var(--chip); color: var(--text); border-radius: 999px; padding: 1px 9px; font-size: 12px; white-space: nowrap; }
+.badge { display: inline-flex; border-radius: 6px; padding: 1px 7px; font-size: 12px; white-space: nowrap; background: var(--chip); color: var(--muted); }
+.badge.ok { background: var(--ok-weak); color: var(--ok); }
+.badge.warn { background: var(--warn-weak); color: var(--warn); }
+.badge.err { background: var(--err-weak); color: var(--err); }
+.badge.accent { background: var(--accent-weak); color: var(--accent); }
+.muted { color: var(--muted); }
+.mono { font-family: var(--mono); font-size: 12px; }
+.small { font-size: 12px; }
+.host { margin-bottom: 14px; overflow: hidden; }
+.host .head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 12px 16px; border-bottom: 1px solid var(--line); }
+.host .head b { font-size: 15px; }
+.host .stale { padding: 8px 16px; background: var(--warn-weak); color: var(--warn); font-size: 13px; border-bottom: 1px solid var(--line); }
+.host .cached { color: var(--muted); font-size: 12.5px; }
+.pin .badge { white-space: normal; }
+.scroll { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; }
+th { text-align: left; font-weight: 550; font-size: 12px; color: var(--muted); padding: 8px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+td { padding: 9px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+tr:last-child td { border-bottom: 0; }
+td .sub { color: var(--muted); font-size: 12px; }
+.badges { display: flex; flex-wrap: wrap; gap: 4px; }
+td.actions { text-align: right; white-space: nowrap; }
+td.actions button + button { margin-left: 6px; }
+.empty { padding: 14px 16px; color: var(--muted); }
+.alias-edit { display: flex; gap: 6px; }
+.alias-edit input { width: 150px; padding: 4px 7px; }
+.resolve { padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.resolve .out:empty { display: none; }
+.resolve h3 { font-size: 13px; margin: 14px 0 6px; font-weight: 600; }
+.resolve td:first-child { white-space: nowrap; }
+.native { padding: 14px 16px; display: flex; flex-direction: column; gap: 6px; }
+.native .line { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; }
+.native code { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+footer { margin-top: 36px; color: var(--muted); font-size: 12.5px; }
+footer code { font-family: var(--mono); }
+.toasts { position: fixed; right: 18px; bottom: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 10; max-width: 460px; }
+.toast { background: var(--card); border: 1px solid var(--line); border-left: 4px solid var(--ok); border-radius: 10px; padding: 10px 14px; box-shadow: 0 6px 24px rgba(0,0,0,.12); white-space: pre-wrap; font-size: 13px; }
+.toast.err { border-left-color: var(--err); }
+.toast.warn { border-left-color: var(--warn); }
+.hint { background: var(--accent-weak); color: var(--text); border-radius: 10px; padding: 10px 14px; font-size: 13px; margin-bottom: 14px; }
+.hint code { font-family: var(--mono); font-size: 12px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="bar">
+    <div>
+      <h1>Claude in Chrome</h1>
+      <div class="sub">Какой сессией, каким браузером и на каком компьютере работает расширение</div>
+    </div>
+    <div class="grow"></div>
+    <div class="scan" id="scan"><span class="spinner"></span><span id="scan-text">Загружаю</span></div>
+    <button id="refresh" class="primary">Обновить с компьютеров</button>
+  </div>
+</header>
+<main>
+  <section>
+    <h2>Сессии</h2>
+    <p class="lead">Новая сессия без вопроса берет браузер, закрепленный в ее конфиге. Видит она только браузеры, где расширение вошло в тот же аккаунт Claude, поэтому чужие варианты в списке выключены</p>
+    <div class="hint">Уже открытая сессия держит выбор в памяти, закрепление ее не переключит. Скажи в ней <code>select_browser</code> с deviceId нужного браузера, его можно скопировать кликом в таблице ниже</div>
+    <div class="grid" id="sessions"></div>
+  </section>
+  <section>
+    <h2>Компьютеры и профили</h2>
+    <p class="lead">Каждый профиль Chrome с расширением выходит на мост отдельным браузером со своим deviceId. Открыть профиль значит вывести его на мост</p>
+    <div id="hosts"></div>
+  </section>
+  <section>
+    <h2>Что сейчас на мосту</h2>
+    <p class="lead">Мост показывает браузеры как Browser 1, Browser 2 и так далее. Вставь сюда вывод list_connected_browsers из любой сессии, и станет видно, какой это компьютер и профиль</p>
+    <div class="card resolve">
+      <textarea id="live" placeholder='[{"deviceId":"...","name":"Browser 1",...}]'></textarea>
+      <div class="row"><button id="resolve" class="primary">Расшифровать</button><span class="muted small" id="resolve-note"></span></div>
+      <div class="out" id="resolve-out"></div>
+    </div>
+  </section>
+  <section>
+    <h2>Локальный канал</h2>
+    <p class="lead">Через native messaging сессии десктопа узнают, какие браузеры стоят на этом компьютере. Расширение сначала стучится в хост приложения Claude, хост Claude Code берет, только если тот не ответил</p>
+    <div class="card native" id="native"></div>
+  </section>
+  <footer id="footer"></footer>
+</main>
+<div class="toasts" id="toasts"></div>
+<script nonce="{{NONCE}}">
+"use strict";
+let state = null;
+let editingKey = null;
+let busy = 0;
+const armed = new Map();
+const choice = new Map();
+
+const $ = (id) => document.getElementById(id);
+const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
+const short = (id) => (id ? id.slice(0, 8) : "");
+const recLabel = (r) => r.alias || r.display_name || r.profile_name || r.profile_dir;
+const recByKey = (key) => state.records.find((r) => r.key === key);
+const hostByName = (name) => state.hosts.find((h) => h.name === name);
+
+function fmtTime(ts) {
+  if (!ts) return "никогда";
+  return new Date(ts * 1000).toLocaleString("ru-RU", {day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit"});
+}
+
+async function api(path, body) {
+  const opts = {method: body ? "POST" : "GET", headers: {"X-Claude-Chrome": "1"}};
+  if (body) {
+    opts.headers["Content-Type"] = "application/json";
+    opts.body = JSON.stringify(body);
+  }
+  const res = await fetch(path, opts);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function toast(text, kind) {
+  const el = document.createElement("div");
+  el.className = "toast" + (kind ? " " + kind : "");
+  el.textContent = text;
+  $("toasts").appendChild(el);
+  setTimeout(() => el.remove(), kind === "err" ? 12000 : 7000);
+}
+
+function setBusy(delta, text) {
+  busy += delta;
+  $("scan").classList.toggle("busy", busy > 0);
+  if (text) $("scan-text").textContent = text;
+  document.querySelectorAll("button[data-action], #refresh, #resolve").forEach((b) => { b.disabled = (busy > 0 && b.dataset.keep !== "1") || b.dataset.off === "1"; });
+}
+
+async function load(live) {
+  setBusy(1, live ? "Сканирую компьютеры" : "Читаю этот компьютер и кэш");
+  try {
+    state = await api("/api/state" + (live ? "?live=1" : ""));
+    render();
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    setBusy(-1);
+    if (state) $("scan-text").textContent = state.mode === "live" ? "Скан с компьютеров в " + fmtTime(state.generated_at) : "Удаленные из кэша, этот компьютер сейчас";
+  }
+}
+
+async function act(path, body, okReload) {
+  setBusy(1, "Применяю");
+  try {
+    const data = await api(path, body);
+    (data.results || []).forEach((r) => toast(r.message, r.ok ? "" : "warn"));
+    if (okReload !== false) {
+      state = await api("/api/state");
+      render();
+    }
+    return data;
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    setBusy(-1);
+    if (state) $("scan-text").textContent = "Обновлено в " + fmtTime(Math.floor(Date.now() / 1000));
+  }
+}
+
+function badges(r) {
+  const out = [];
+  if (r.pinned_in.length) out.push('<span class="badge accent">закреплен: ' + esc(r.pinned_in.join(", ")) + "</span>");
+  if (!r.device_id) out.push('<span class="badge">еще не выходил на мост</span>');
+  if (!r.enabled) out.push('<span class="badge err">расширение выключено</span>');
+  if (r.auth_problem) out.push('<span class="badge warn">нужен вход в расширении</span>');
+  if (r.device_id && !r.account_uuid) out.push('<span class="badge warn">не вошел в Claude</span>');
+  if (r.other_account) out.push('<span class="badge warn">другой аккаунт Claude</span>');
+  out.push(r.open ? '<span class="badge ok">открыт</span>' : '<span class="badge">закрыт</span>');
+  return out.join("");
+}
+
+function optionsFor(s) {
+  let html = "";
+  if (!s.paired_id || !s.target_key) html += '<option value="">' + (s.paired_id ? "Закрепленного нет в инвентаре" : "Выбери браузер") + "</option>";
+  state.hosts.forEach((h) => {
+    const recs = state.records.filter((r) => r.host === h.name && r.device_id);
+    if (!recs.length) return;
+    html += '<optgroup label="' + esc(h.name + (h.computer && h.computer !== h.name ? " (" + h.computer + ")" : "")) + '">';
+    recs.forEach((r) => {
+      const mismatch = s.account_uuid && r.account_uuid && s.account_uuid !== r.account_uuid;
+      const parts = [recLabel(r), r.browser + "/" + r.profile_dir, r.google_user || ""].filter(Boolean);
+      let text = parts.join(" · ");
+      if (mismatch) text += " (другой аккаунт Claude)";
+      else if (!r.open) text += " (закрыт)";
+      html += '<option value="' + esc(r.key) + '"' + (mismatch ? " disabled" : "") + ">" + esc(text) + "</option>";
+    });
+    html += "</optgroup>";
+  });
+  return html;
+}
+
+function sessionCard(s) {
+  const rec = s.target_key ? recByKey(s.target_key) : null;
+  let pin;
+  if (!s.paired_id) {
+    pin = '<span class="none">Не закреплен, новая сессия спросит, какой браузер взять</span>';
+  } else if (!rec) {
+    pin = '<span class="mono">' + esc(short(s.paired_id)) + "</span> " + esc(s.paired_name || "");
+  } else {
+    pin = "<b>" + esc(recLabel(rec)) + '</b> <span class="muted">' + esc(rec.where) + "</span>";
+  }
+  pin += s.problems.map((p) => '<span class="badge warn">' + esc(p) + "</span>").join("");
+  const selected = choice.has(s.name) ? choice.get(s.name) : (s.target_key || "");
+  const toggleLabel = s.kind === "desktop" ? "Браузер в Cowork включен" : "Инструменты Chrome включены по умолчанию";
+  return '<div class="card session" data-config="' + esc(s.name) + '">' +
+    '<div class="top"><b>' + esc(s.name) + '</b><span class="chip">' + esc(s.account) + "</span></div>" +
+    '<div class="muted small">' + esc(s.note) + ' · <span class="path">' + esc(s.path) + "</span></div>" +
+    '<div><div class="label">Новая сессия возьмет</div><div class="pin">' + pin + "</div></div>" +
+    '<div class="row"><select data-role="choice" data-config="' + esc(s.name) + '">' + optionsFor(s) + "</select>" +
+    '<button class="primary" data-action="pin" data-config="' + esc(s.name) + '"' + (selected && selected !== s.target_key ? "" : ' data-off="1" disabled') + ">Закрепить</button>" +
+    (s.paired_id ? '<button data-action="unpin" data-config="' + esc(s.name) + '">Снять</button>' : "") + "</div>" +
+    '<label class="switch"><input type="checkbox" data-action="toggle" data-config="' + esc(s.name) + '"' + (s.default_enabled ? " checked" : "") + "> " + esc(toggleLabel) + "</label>" +
+    "</div>";
+}
+
+function renderSessions() {
+  $("sessions").innerHTML = state.sessions.map(sessionCard).join("");
+  state.sessions.forEach((s) => {
+    const sel = document.querySelector('select[data-config="' + CSS.escape(s.name) + '"]');
+    if (!sel) return;
+    const want = choice.has(s.name) ? choice.get(s.name) : (s.target_key || "");
+    sel.value = want;
+    if (sel.value !== want) sel.value = "";
+  });
+}
+
+function hostCard(h) {
+  const recs = state.records.filter((r) => r.host === h.name);
+  let head = '<div class="head"><b>' + esc(h.name) + "</b>";
+  if (h.computer && h.computer !== h.name) head += '<span class="muted">' + esc(h.computer) + "</span>";
+  head += h.local ? '<span class="chip">этот компьютер</span>' : '<span class="chip">ssh ' + esc(h.via || "") + "</span>";
+  if (h.platform) head += '<span class="chip">' + esc({darwin: "macOS", win32: "Windows", linux: "Linux"}[h.platform] || h.platform) + "</span>";
+  head += "</div>";
+  let stale = "";
+  if (h.stale && h.error) stale = '<div class="stale">Сейчас недоступен, показан скан от ' + esc(fmtTime(h.scanned_at)) + ". " + esc(h.error) + "</div>";
+  else if (h.stale) head = head.replace(/<\/div>$/, '<span class="cached">из кэша, скан от ' + esc(fmtTime(h.scanned_at)) + "</span></div>");
+  if (!recs.length) return '<div class="card host">' + head + stale + '<div class="empty">Расширение не найдено ни в одном профиле</div></div>';
+  const rows = recs.map((r) => {
+    let name;
+    if (editingKey === r.key) {
+      name = '<div class="alias-edit"><input type="text" id="alias-input" maxlength="60" value="' + esc(r.alias || "") + '" placeholder="свое имя">' +
+        '<button class="small primary" data-action="alias-save" data-key="' + esc(r.key) + '" data-keep="1">OK</button>' +
+        '<button class="small" data-action="alias-cancel" data-keep="1">Отмена</button></div>';
+    } else {
+      name = "<div><b>" + esc(recLabel(r)) + "</b></div>";
+      if (r.bridge_name && r.bridge_name !== recLabel(r)) name += '<div class="sub">на мосту: ' + esc(r.bridge_name) + "</div>";
+    }
+    const dev = r.device_id
+      ? '<button class="link" data-action="copy" data-value="' + esc(r.device_id) + '" data-keep="1" title="Скопировать deviceId целиком">' + esc(short(r.device_id)) + "</button>"
+      : '<span class="muted small">нет</span>';
+    const isArmed = armed.has(r.key) && Date.now() - armed.get(r.key) < 5000;
+    let actions = "";
+    if (r.can_open) actions += '<button class="small' + (isArmed ? " armed" : "") + '" data-action="open" data-key="' + esc(r.key) + '">' + (isArmed ? "Точно открыть на " + esc(r.host) + "?" : "Открыть") + "</button>";
+    if (r.device_id && editingKey !== r.key) actions += '<button class="small" data-action="alias-edit" data-key="' + esc(r.key) + '">Имя</button>';
+    return "<tr><td>" + name + "</td><td>" + dev + "</td>" +
+      "<td>" + esc(r.browser + "/" + r.profile_dir) + '<div class="sub">' + esc(r.profile_name || "") + "</div></td>" +
+      "<td>" + esc(r.google_user || "-") + "</td>" +
+      "<td>" + esc(r.account_label || "-") + "</td>" +
+      '<td><div class="badges">' + badges(r) + "</div></td>" +
+      '<td class="muted small">' + esc(r.version || "-") + "</td>" +
+      '<td class="actions">' + actions + "</td></tr>";
+  }).join("");
+  return '<div class="card host">' + head + stale + '<div class="scroll"><table><thead><tr><th>Браузер</th><th>deviceId</th><th>Профиль</th><th>Google</th><th>Claude</th><th>Состояние</th><th>Версия</th><th></th></tr></thead><tbody>' + rows + "</tbody></table></div></div>";
+}
+
+function renderHosts() {
+  $("hosts").innerHTML = state.hosts.map(hostCard).join("");
+  const input = $("alias-input");
+  if (input) { input.focus(); input.select(); }
+}
+
+function renderNative() {
+  const n = state.native;
+  if (!n) { $("native").innerHTML = '<div class="muted">Только для macOS</div>'; return; }
+  let html = n.hosts.map((h) => '<div class="line"><b>' + esc(h.name) + "</b><code>" + esc(h.path) + (h.exec ? " → " + esc(h.exec) : "") + '</code><span class="muted small">' + esc(h.browsers.join(", ")) + "</span></div>").join("");
+  const kinds = {};
+  n.processes.forEach((p) => { kinds[p.kind] = (kinds[p.kind] || 0) + 1; });
+  const procs = Object.keys(kinds).sort().map((k) => k + " " + kinds[k]).join(", ") || "нет";
+  html += '<div class="line muted">Запущено native host: ' + esc(procs) + ", сокетов в <code>" + esc(n.sock_dir) + "</code>: " + esc(n.sockets) + "</div>";
+  $("native").innerHTML = html;
+}
+
+function renderFooter() {
+  $("footer").innerHTML = "Компьютеры и ssh-адреса в <code>" + esc(state.paths.hosts) + "</code>. Перед каждой правкой конфига копия ложится в <code>" + esc(state.paths.backups) + "</code>. Аккаунт этой сессии: " + esc(state.session_account_label || "неизвестен");
+}
+
+function render() {
+  if (!state) return;
+  renderSessions();
+  renderHosts();
+  renderNative();
+  renderFooter();
+  setBusy(0);
+}
+
+function renderResolve(data) {
+  const live = data.live.map((r) => {
+    let here = r.on_this_computer ? '<span class="badge ok">этот компьютер</span>' : "";
+    if (r.in_use) here += '<span class="badge accent">в работе у сессии</span>';
+    const where = r.where ? esc(r.where) : '<span class="badge warn">неизвестный компьютер</span>';
+    return "<tr><td><b>" + esc(r.name) + '</b></td><td class="mono">' + esc(short(r.device_id)) + '</td><td><div class="badges">' + (here || '<span class="muted">-</span>') + "</div></td><td>" + where + "</td><td>" + esc(r.google_user || "-") + "</td><td>" + esc(r.account || "-") + "</td><td>" + esc(r.pinned_in.join(", ") || "-") + "</td></tr>";
+  }).join("");
+  let html = "<h3>Подключены к мосту</h3><div class=\"scroll\"><table><thead><tr><th>На мосту</th><th>deviceId</th><th></th><th>Где на самом деле</th><th>Google</th><th>Claude</th><th>Закреплен в</th></tr></thead><tbody>" + live + "</tbody></table></div>";
+  if (data.missing.length) {
+    const rows = data.missing.map((r) => '<tr><td class="mono">' + esc(short(r.device_id)) + "</td><td>" + esc(r.where) + "</td><td>" + esc(r.google_user || "-") + "</td><td>" + esc(r.account || "-") + "</td><td>" + esc(r.reason) + "</td></tr>").join("");
+    html += "<h3>Есть в инвентаре, но этой сессии на мосту не видны</h3><div class=\"scroll\"><table><thead><tr><th>deviceId</th><th>Где</th><th>Google</th><th>Claude</th><th>Почему</th></tr></thead><tbody>" + rows + "</tbody></table></div>";
+  }
+  $("resolve-out").innerHTML = html;
+}
+
+document.addEventListener("change", (ev) => {
+  const t = ev.target;
+  if (t.matches('select[data-role="choice"]')) {
+    choice.set(t.dataset.config, t.value);
+    const s = state.sessions.find((x) => x.name === t.dataset.config);
+    const btn = document.querySelector('button[data-action="pin"][data-config="' + CSS.escape(t.dataset.config) + '"]');
+    if (btn) {
+      btn.dataset.off = !t.value || t.value === (s && s.target_key) ? "1" : "";
+      btn.disabled = btn.dataset.off === "1" || busy > 0;
+    }
+  }
+  if (t.matches('input[data-action="toggle"]')) {
+    act("/api/enable", {configs: [t.dataset.config], value: t.checked});
+  }
+});
+
+document.addEventListener("keydown", (ev) => {
+  if (ev.target.id === "alias-input") {
+    if (ev.key === "Enter") document.querySelector('button[data-action="alias-save"]').click();
+    if (ev.key === "Escape") { editingKey = null; renderHosts(); }
+  }
+});
+
+document.addEventListener("click", async (ev) => {
+  const b = ev.target.closest("button[data-action]");
+  if (!b || b.disabled) return;
+  const a = b.dataset.action;
+  if (a === "pin") {
+    const key = choice.get(b.dataset.config);
+    if (!key) return;
+    choice.delete(b.dataset.config);
+    await act("/api/pin", {key: key, configs: [b.dataset.config]});
+  } else if (a === "unpin") {
+    choice.delete(b.dataset.config);
+    await act("/api/unpin", {configs: [b.dataset.config]});
+  } else if (a === "copy") {
+    try {
+      await navigator.clipboard.writeText(b.dataset.value);
+      toast("Скопировал deviceId " + b.dataset.value);
+    } catch (e) {
+      toast("Не смог скопировать: " + b.dataset.value, "warn");
+    }
+  } else if (a === "open") {
+    const r = recByKey(b.dataset.key);
+    const h = hostByName(r.host);
+    if (!h.local && !(armed.has(r.key) && Date.now() - armed.get(r.key) < 5000)) {
+      armed.set(r.key, Date.now());
+      renderHosts();
+      setTimeout(() => { if (armed.has(r.key)) { armed.delete(r.key); renderHosts(); } }, 5000);
+      return;
+    }
+    armed.delete(r.key);
+    await act("/api/open", {key: r.key}, false);
+    setTimeout(() => load(false), 6000);
+  } else if (a === "alias-edit") {
+    editingKey = b.dataset.key;
+    renderHosts();
+  } else if (a === "alias-cancel") {
+    editingKey = null;
+    renderHosts();
+  } else if (a === "alias-save") {
+    const value = $("alias-input").value;
+    editingKey = null;
+    await act("/api/alias", {key: b.dataset.key, name: value});
+  }
+});
+
+$("refresh").addEventListener("click", () => load(true));
+$("resolve").addEventListener("click", async () => {
+  const text = $("live").value.trim();
+  if (!text) { toast("Вставь вывод list_connected_browsers", "warn"); return; }
+  setBusy(1, "Расшифровываю");
+  try {
+    renderResolve(await api("/api/resolve", {text: text}));
+    $("resolve-note").textContent = "";
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    setBusy(-1);
+    if (state) $("scan-text").textContent = "Готово";
+  }
+});
+
+load(false).then(() => load(true));
+</script>
+</body>
+</html>
+"""
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,6 @@
+__pycache__/
+.claude/
+CLAUDE.md
+AGENTS.md
+.mcp.json
+*.jsonl
