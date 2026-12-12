@@ -8,3 +8,4 @@ dist/
 .build/
 *.sock
 *.sqlite3*
+.DS_Store

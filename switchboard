@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import concurrent.futures
 import glob
 import http.server
 import json
@@ -108,12 +109,14 @@ def snappy_decompress(data):
             length = (tag >> 2) + 1
             offset = int.from_bytes(data[pos:pos + 4], "little")
             pos += 4
+        if offset <= 0 or offset > len(out):
+            raise ValueError("bad snappy copy offset %d" % offset)
         start = len(out) - offset
         if offset >= length:
             out += out[start:start + length]
         else:
-            for i in range(length):
-                out.append(out[start + i])
+            chunk = out[start:]
+            out += (chunk * (length // offset + 1))[:length]
     return bytes(out)
 
 
@@ -144,7 +147,14 @@ def sst_entries(block):
         yield key, value
 
 
-def read_sst(path):
+def block_may_hold(low, high, wanted):
+    for key in wanted:
+        if (low is None or key >= low) and key <= high:
+            return True
+    return False
+
+
+def read_sst(path, wanted=None):
     with open(path, "rb") as f:
         data = f.read()
     footer = data[-48:]
@@ -153,7 +163,13 @@ def read_sst(path):
     _, pos = varint(footer, pos)
     index_offset, pos = varint(footer, pos)
     index_size, pos = varint(footer, pos)
-    for _, handle in sst_entries(sst_block(data, index_offset, index_size)):
+    low = None
+    for separator, handle in list(sst_entries(sst_block(data, index_offset, index_size))):
+        high = separator[:-8]
+        skip = wanted is not None and not block_may_hold(low, high, wanted)
+        low = high
+        if skip:
+            continue
         hpos = 0
         block_offset, hpos = varint(handle, hpos)
         block_size, hpos = varint(handle, hpos)
@@ -213,17 +229,33 @@ def read_wal(path):
             pass
 
 
+STORE_CACHE = {}
+
+
+def store_entries(name, wanted):
+    stat = os.stat(name)
+    sign = (stat.st_size, stat.st_mtime_ns)
+    hit = STORE_CACHE.get(name)
+    if hit and hit[0] == sign:
+        return hit[1]
+    reader = read_sst(name, sorted(wanted)) if name.endswith(".ldb") else read_wal(name)
+    found = [(key, seq, kind, value) for key, seq, kind, value in reader if key in wanted]
+    STORE_CACHE[name] = (sign, found)
+    return found
+
+
 def read_extension_store(path):
-    wanted = set(STORE_KEYS)
+    wanted = {key.encode("utf-8") for key in STORE_KEYS}
     best = {}
     files = sorted(glob.glob(os.path.join(path, "*.ldb"))) + sorted(glob.glob(os.path.join(path, "*.log")))
     errors = []
+    for name in [n for n in STORE_CACHE if os.path.dirname(n) == path and n not in files]:
+        STORE_CACHE.pop(name, None)
     for name in files:
-        reader = read_sst(name) if name.endswith(".ldb") else read_wal(name)
         try:
-            for key, seq, kind, value in reader:
+            for key, seq, kind, value in store_entries(name, wanted):
                 skey = key.decode("utf-8", "replace")
-                if skey in wanted and (skey not in best or seq > best[skey][0]):
+                if skey not in best or seq > best[skey][0]:
                     best[skey] = (seq, kind, value)
         except (OSError, ValueError, IndexError, struct.error) as exc:
             errors.append("%s: %s" % (os.path.basename(name), exc))
@@ -419,39 +451,53 @@ def scan_remote(host):
     return None, last_error
 
 
-def collect(offline=False, only=None):
+def scan_remotes(hosts, only=None):
+    todo = [h for h in hosts if not h.get("local") and (not only or h["name"] in only)]
+    if not todo:
+        return {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(todo)) as pool:
+        futures = {h["name"]: pool.submit(scan_remote, h) for h in todo}
+    return {name: future.result() for name, future in futures.items()}
+
+
+def collect(offline=False, only=None, scanned=None):
     hosts = load_hosts()
+    if scanned is None and not offline:
+        scanned = scan_remotes(hosts, only)
     inventory = load_json(INVENTORY_FILE, {}) or {}
     result = {}
+    failed = {}
     for host in hosts:
         name = host["name"]
-        if only and name not in only:
-            if name in inventory:
-                result[name] = dict(inventory[name], stale=True)
-            continue
+        cached = inventory.get(name)
         if host.get("local"):
+            if only and name not in only:
+                if cached:
+                    result[name] = dict(cached, stale=True)
+                continue
             data = scan_local()
             data["local"] = True
             result[name] = data
             continue
-        if offline:
-            if name in inventory:
-                result[name] = dict(inventory[name], stale=True)
+        if offline or (only and name not in only):
+            if cached:
+                result[name] = dict(cached, stale=True, error=cached.get("last_error"))
             continue
-        data, error = scan_remote(host)
+        data, error = (scanned or {}).get(name) or (None, "компьютер не сканировался")
         if data is not None:
             result[name] = data
-        elif name in inventory:
-            result[name] = dict(inventory[name], stale=True, error=error)
-        else:
-            result[name] = {"error": error, "browsers": [], "stale": True}
+            continue
+        failed[name] = error
+        result[name] = dict(cached or {"browsers": []}, stale=True, error=error)
     saved = {}
     for name, data in result.items():
-        if data.get("stale"):
+        if name in failed:
+            saved[name] = dict(inventory.get(name) or {"browsers": []}, last_error=failed[name])
+        elif data.get("stale"):
             if name in inventory:
                 saved[name] = inventory[name]
         else:
-            saved[name] = {k: v for k, v in data.items() if k not in ("stale", "error")}
+            saved[name] = {k: v for k, v in data.items() if k not in ("stale", "error", "last_error")}
     ensure_conf()
     write_json(INVENTORY_FILE, saved)
     return hosts, result
@@ -640,11 +686,11 @@ def print_browsers(hosts, result, records, labels):
             head += " - через %s" % data["via"]
         if data.get("stale"):
             when = data.get("scanned_at")
-            stamp = time.strftime("%d.%m %H:%M", time.localtime(when)) if when else "никогда"
+            stamp = time.strftime("%d.%m %H:%M", time.localtime(when)) if when else None
             if data.get("error"):
-                head += " - сейчас недоступен (%s), данные скана от %s" % (data["error"], stamp)
+                head += " - сейчас недоступен (%s), %s" % (data["error"], "показан скан от %s" % stamp if stamp else "сканов еще не было")
             else:
-                head += " - из кэша, скан от %s" % stamp
+                head += " - из кэша, скан от %s" % stamp if stamp else " - сканов еще не было"
         print("\n" + head)
         rows = [("device", "имя на мосту", "алиас", "профиль", "Google", "Claude", "версия", "состояние")]
         for rec in [r for r in records if r["host"] == name]:
@@ -748,8 +794,8 @@ NATIVE_LABELS = {
 }
 
 
-def load_world(offline=True, only=None):
-    hosts, result = collect(offline=offline, only=only)
+def load_world(offline=True, only=None, scanned=None):
+    hosts, result = collect(offline=offline, only=only, scanned=scanned)
     records = build_records(result, load_aliases())
     configs = session_configs()
     labels = account_labels(configs)
@@ -869,7 +915,7 @@ def update_config(cfg, mutate):
     else:
         mutate(data)
     write_json(path, data)
-    time.sleep(1.5)
+    time.sleep(0.6)
     again = load_json(path, {}) or {}
     holder = (again.get("preferences") or {}) if cfg["kind"] == "desktop" else again
     return holder
@@ -1244,8 +1290,8 @@ def session_node(cfg, records, tree_email):
     return node
 
 
-def ui_state(offline):
-    hosts, result, records, configs, labels = load_world(offline=offline)
+def ui_state(offline, scanned=None):
+    hosts, result, records, configs, labels = load_world(offline=offline, scanned=scanned)
     host_map = {h["name"]: h for h in hosts}
     computers = []
     for h in hosts:
@@ -1257,6 +1303,7 @@ def ui_state(offline):
             "title": "Этот компьютер" if data.get("local") else h["name"],
             "sub": data.get("computer") or "",
             "down": bool(data.get("stale") and data.get("error")),
+            "scanned_at": data.get("scanned_at"),
             "browsers": [browser_view(r, h) for r in records if r["host"] == h["name"]],
         })
     code_cfg = next((c for c in configs if c["name"] == "code"), None)
@@ -1786,6 +1833,7 @@ def cmd_bridge(args):
     table(rows)
     return 0 if st["running"] else 1
 UI_LOCK = threading.Lock()
+SCAN_LOCK = threading.Lock()
 
 
 class UiHandler(http.server.BaseHTTPRequestHandler):
@@ -1847,7 +1895,15 @@ class UiHandler(http.server.BaseHTTPRequestHandler):
             if not self.guard(True):
                 return
             live = "live=1" in query.split("&")
-            self.run_api(lambda: ui_state(offline=not live))
+            scanned = None
+            if live:
+                try:
+                    with SCAN_LOCK:
+                        scanned = scan_remotes(load_hosts())
+                except Exception as exc:
+                    self.reply(500, {"error": "%s: %s" % (type(exc).__name__, exc)})
+                    return
+            self.run_api(lambda: ui_state(offline=not live, scanned=scanned))
             return
         if path in ("/api/bridge", "/api/bridge/health"):
             if not self.guard(True):
@@ -2198,10 +2254,14 @@ let notice = null;
 let phrase = "";
 let drag = null;
 let suppressClick = false;
+let queued = null;
+let actSeq = 0;
+const PICK_FIRST = "Сначала нажми на сессию слева или справа, а потом на этот браузер";
 
 const $ = (id) => document.getElementById(id);
 const esc = (v) => String(v == null ? "" : v).replace(/[&<>"']/g, (c) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 const fmtTime = (t) => new Date(t * 1000).toLocaleTimeString("ru-RU", {hour: "2-digit", minute: "2-digit"});
+const fmtDay = (t) => new Date(t * 1000).toLocaleString("ru-RU", {day: "numeric", month: "short", hour: "2-digit", minute: "2-digit"});
 const board = $("board");
 
 async function api(path, body) {
@@ -2296,9 +2356,12 @@ function brHtml(b) {
 }
 
 function pcHtml(c) {
-  const brs = c.browsers.length ? c.browsers.map(brHtml).join("") : '<div class="empty">Расширения Claude in Chrome здесь нет</div>';
+  const never = c.down && !c.scanned_at;
+  const empty = never ? "Компьютер еще ни разу не ответил" : "Расширения Claude in Chrome здесь нет";
+  const brs = c.browsers.length ? c.browsers.map(brHtml).join("") : '<div class="empty">' + empty + "</div>";
+  const down = never ? "сейчас недоступен" : "сейчас недоступен, показан скан от " + fmtDay(c.scanned_at);
   return '<div class="pc"><div class="pch"><h3>' + esc(c.title) + '</h3><span class="sub">' + esc(c.sub) + "</span>" +
-    (c.down ? '<span class="down">сейчас недоступен, показан прошлый скан</span>' : "") + '</div><div class="brs">' + brs + "</div></div>";
+    (c.down ? '<span class="down">' + esc(down) + "</span>" : "") + '</div><div class="brs">' + brs + "</div></div>";
 }
 
 function render() {
@@ -2408,24 +2471,40 @@ function toast(text, kind, action) {
 }
 
 async function load(live) {
-  if (loading || acting || drag) return;
+  if (drag) return;
+  if (loading || acting) {
+    queued = queued === true || Boolean(live);
+    return;
+  }
+  if (queued !== null) {
+    live = live || queued;
+    queued = null;
+  }
   loading = true;
+  const seq = actSeq;
   if (live) setStatus("Проверяю компьютеры", true);
   try {
-    state = await api("/api/state" + (live ? "?live=1" : ""));
-    if (live) { lastLive = Date.now(); liveAt = state.generated_at; }
-    render();
-    setStatus(statusText(), false);
+    const next = await api("/api/state" + (live ? "?live=1" : ""));
+    if (live) { lastLive = Date.now(); liveAt = next.generated_at; }
+    if (seq !== actSeq || acting) {
+      if (queued === null) queued = false;
+    } else {
+      state = next;
+      render();
+      setStatus(statusText(), false);
+    }
   } catch (e) {
     setStatus(e.message, false);
   } finally {
     loading = false;
+    if (queued !== null && !acting && !drag) load(queued);
   }
 }
 
 async function act(path, body, sess) {
   if (acting) return;
   acting = true;
+  actSeq += 1;
   setStatus("Применяю", true);
   try {
     const r = await api(path, body);
@@ -2475,12 +2554,21 @@ function pickBrowser(id, key) {
   act("/api/attach", {session: id, profile: key}, s);
 }
 
+function portAt(x, y) {
+  for (const port of board.querySelectorAll(".port")) {
+    const r = port.getBoundingClientRect();
+    if (x >= r.left - 3 && x <= r.right + 3 && y >= r.top - 3 && y <= r.bottom + 3) return port;
+  }
+  return null;
+}
+
 board.addEventListener("pointerdown", (e) => {
-  const port = e.target.closest(".port");
+  if (e.button !== 0) return;
+  const port = e.target.closest(".port") || portAt(e.clientX, e.clientY);
   if (!port || !state) return;
   e.preventDefault();
   drag = {id: port.dataset.port, dir: port.closest(".tree").classList.contains("app") ? 1 : -1, moved: false};
-  port.setPointerCapture(e.pointerId);
+  try { port.setPointerCapture(e.pointerId); } catch (err) { drag.captured = false; }
   board.classList.add("dragging");
   select(drag.id);
 });
@@ -2503,6 +2591,7 @@ board.addEventListener("pointerup", (e) => {
   const id = drag.id;
   drag = null;
   suppressClick = true;
+  setTimeout(() => { suppressClick = false; }, 0);
   board.classList.remove("dragging");
   const temp = $("temp");
   if (temp) temp.setAttribute("d", "");
@@ -2521,7 +2610,11 @@ board.addEventListener("click", (e) => {
   const sess = e.target.closest(".sess");
   if (sess) { select(selected === sess.dataset.session ? null : sess.dataset.session); return; }
   const node = e.target.closest(".br");
-  if (node) { if (selected) pickBrowser(selected, node.dataset.key); return; }
+  if (node) {
+    if (selected) pickBrowser(selected, node.dataset.key);
+    else toast(PICK_FIRST);
+    return;
+  }
   select(null);
 });
 
@@ -2530,7 +2623,11 @@ board.addEventListener("keydown", (e) => {
   const sess = e.target.closest(".sess");
   const node = e.target.closest(".br");
   if (sess) { e.preventDefault(); select(selected === sess.dataset.session ? null : sess.dataset.session); }
-  else if (node && selected) { e.preventDefault(); pickBrowser(selected, node.dataset.key); }
+  else if (node) {
+    e.preventDefault();
+    if (selected) pickBrowser(selected, node.dataset.key);
+    else toast(PICK_FIRST);
+  }
 });
 
 $("hint").addEventListener("click", (e) => {

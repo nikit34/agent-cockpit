@@ -19,5 +19,6 @@ if [ "${1:-}" = "--install" ]; then
     mkdir -p "$HOME/Applications"
     rm -rf "$HOME/Applications/Claude Switchboard.app"
     cp -R "$app" "$HOME/Applications/"
+    rm -rf "$app"
     echo "Установлено: $HOME/Applications/Claude Switchboard.app"
 fi
