@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures
+import getpass
 import glob
+import hashlib
 import http.server
 import json
 import os
@@ -16,6 +18,7 @@ import sqlite3
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -1442,6 +1445,9 @@ def ui_state(offline, scanned=None):
         })
     app_email = next((c.get("email") for c in configs if c["name"] == "desktop"), None)
     nodes = [session_node(c, records, app_email) for c in configs]
+    main_acct = acct_active()
+    for node in nodes:
+        node["main"] = bool(main_acct) and node["tree"] == "terminal" and node["id"] == main_acct and os.path.isdir(acct_dir(main_acct))
     order = {"desktop": 0, "code": 1}
     nodes.sort(key=lambda n: (n["tree"] != "app", order.get(n["id"], 2)))
     return {
@@ -2044,6 +2050,11 @@ class UiHandler(http.server.BaseHTTPRequestHandler):
                     return
             self.run_api(lambda: ui_state(offline=not live, scanned=scanned))
             return
+        if path == "/api/accounts":
+            if not self.guard(True):
+                return
+            self.run_api(accounts_state, ACCT_LOCK)
+            return
         if path in ("/api/bridge", "/api/bridge/health"):
             if not self.guard(True):
                 return
@@ -2057,6 +2068,9 @@ class UiHandler(http.server.BaseHTTPRequestHandler):
             return
         handler = UI_ACTIONS.get(self.path)
         lock = UI_LOCK
+        if handler is None and self.path in ACCT_ACTIONS:
+            handler = ACCT_ACTIONS[self.path]
+            lock = ACCT_LOCK
         if handler is None:
             handler = BRIDGE_ACTIONS.get(self.path)
             lock = BRIDGE_ACT_LOCK
@@ -2102,6 +2116,872 @@ def cmd_ui(args):
     return 0
 
 
+ACCT_PROG = "switchboard acct"
+ACCT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+ACCT_SHARED = (
+    "settings.json", "settings.local.json", "CLAUDE.md", "RTK.md", "keybindings.json",
+    "hooks", "plugins", "agents", "skills", "rules", "commands", "ide", "paste-cache", "cache", "downloads",
+)
+ACCT_DEFAULT_SERVICE = "Claude Code-credentials"
+ACCT_PLANS = {"claude_team": "Team", "claude_enterprise": "Enterprise", "claude_pro": "Pro"}
+
+
+def acct_base():
+    return os.path.expanduser("~/.claude")
+
+
+def acct_root():
+    return os.path.join(acct_base(), "accounts")
+
+
+def acct_dir(name):
+    return os.path.join(acct_root(), name)
+
+
+def acct_root_ensure():
+    os.makedirs(acct_root(), exist_ok=True)
+    os.chmod(acct_root(), 0o700)
+
+
+def acct_check_name(name):
+    if not name:
+        raise UserError("Нужно имя аккаунта")
+    if not ACCT_NAME_RE.match(name):
+        raise UserError("Имя \"%s\" не подходит, можно латиницу, цифры, точку, подчеркивание и дефис" % name)
+    return name
+
+
+def acct_require(name):
+    acct_check_name(name)
+    folder = acct_dir(name)
+    if not os.path.isdir(folder):
+        raise UserError("Аккаунта \"%s\" нет" % name)
+    return folder
+
+
+def acct_service(folder):
+    path = os.path.abspath(os.path.expanduser(folder))
+    return "Claude Code-credentials-" + hashlib.sha256(path.encode()).hexdigest()[:8]
+
+
+def acct_user():
+    return os.environ.get("USER") or getpass.getuser()
+
+
+def acct_write_file(path, text):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def acct_write_json(path, data):
+    acct_write_file(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+
+
+def security(args, timeout=30):
+    try:
+        return subprocess.run(["security"] + args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UserError("Связка ключей не ответила, потому что %s" % exc)
+
+
+def cred_service(folder):
+    return acct_service(folder) if folder else ACCT_DEFAULT_SERVICE
+
+
+def cred_file(folder):
+    return os.path.join(folder or acct_base(), ".credentials.json")
+
+
+def cred_exists(folder=None):
+    if sys.platform == "darwin":
+        try:
+            return security(["find-generic-password", "-s", cred_service(folder), "-a", acct_user()], 10).returncode == 0
+        except UserError:
+            return False
+    return os.path.isfile(cred_file(folder))
+
+
+def cred_read(folder=None):
+    if sys.platform == "darwin":
+        proc = security(["find-generic-password", "-s", cred_service(folder), "-a", acct_user(), "-w"])
+        value = proc.stdout.rstrip("\n") if proc.returncode == 0 else ""
+        return value or None
+    try:
+        with open(cred_file(folder), encoding="utf-8") as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
+def cred_write(folder, secret):
+    if sys.platform == "darwin":
+        proc = security(["add-generic-password", "-U", "-s", cred_service(folder), "-a", acct_user(), "-w", secret])
+        if proc.returncode != 0:
+            raise UserError("Связка ключей не приняла вход, потому что %s" % (proc.stderr.strip() or "код %d" % proc.returncode))
+        return
+    acct_write_file(cred_file(folder), secret)
+
+
+def cred_delete(folder):
+    if sys.platform == "darwin":
+        try:
+            security(["delete-generic-password", "-s", cred_service(folder), "-a", acct_user()], 10)
+        except UserError:
+            pass
+        return
+    try:
+        os.unlink(cred_file(folder))
+    except FileNotFoundError:
+        pass
+
+
+def acct_active():
+    try:
+        with open(os.path.join(acct_root(), ".active"), encoding="utf-8") as f:
+            return f.readline().strip()
+    except OSError:
+        return ""
+
+
+def acct_set_active(name):
+    acct_root_ensure()
+    acct_write_file(os.path.join(acct_root(), ".active"), name + "\n")
+
+
+def acct_dirmap():
+    data = load_json(os.path.join(acct_root(), ".dirmap.json"), {})
+    return data if isinstance(data, dict) else {}
+
+
+def acct_save_dirmap(data):
+    acct_root_ensure()
+    acct_write_json(os.path.join(acct_root(), ".dirmap.json"), data)
+
+
+def acct_lookup(cwd):
+    cwd = os.path.realpath(cwd)
+    best, match = "", ""
+    for directory, name in acct_dirmap().items():
+        if cwd == directory or cwd.startswith(directory.rstrip("/") + os.sep):
+            if len(directory) > len(best):
+                best, match = directory, name
+    return match
+
+
+def acct_bound_dirs(name, data=None):
+    return sorted(d for d, n in (acct_dirmap() if data is None else data).items() if n == name)
+
+
+def acct_account(name):
+    data = load_json(os.path.join(acct_dir(name), ".claude.json"), {}) or {}
+    account = data.get("oauthAccount") if isinstance(data, dict) else None
+    return account if isinstance(account, dict) else {}
+
+
+def acct_cwd():
+    try:
+        return os.getcwd()
+    except OSError:
+        return os.environ.get("PWD") or os.path.expanduser("~")
+
+
+def acct_resolve(cwd=None, warn=True):
+    cwd = cwd or acct_cwd()
+    name = acct_lookup(cwd)
+    if name and os.path.isdir(acct_dir(name)):
+        if acct_account(name).get("emailAddress"):
+            return name, "bound"
+        if warn:
+            print("%s: папка привязана к \"%s\", но в нем еще не выполнен вход, поэтому взят выбранный аккаунт. "
+                  "Войди командой %s exec %s -- auth login" % (ACCT_PROG.split()[0], name, ACCT_PROG, name), file=sys.stderr)
+    return acct_active(), "selected"
+
+
+def acct_link_shared(folder):
+    base = acct_base()
+    for item in ACCT_SHARED:
+        source = os.path.join(base, item)
+        target = os.path.join(folder, item)
+        if not os.path.lexists(source):
+            continue
+        if os.path.islink(target):
+            if os.readlink(target) != source:
+                os.unlink(target)
+                os.symlink(source, target)
+        elif not os.path.exists(target):
+            os.symlink(source, target)
+
+
+def acct_meta(account):
+    return {
+        "version": 2,
+        "email": account.get("emailAddress", ""),
+        "accountUuid": account.get("accountUuid", ""),
+        "organizationName": account.get("organizationName", ""),
+        "organizationType": account.get("organizationType", ""),
+        "rateLimitTier": account.get("organizationRateLimitTier", ""),
+    }
+
+
+def acct_base_config():
+    data = load_json(os.path.expanduser("~/.claude.json"), {}) or {}
+    return data if isinstance(data, dict) else {}
+
+
+def acct_write_files(folder, account):
+    base = acct_base_config()
+    base["oauthAccount"] = account
+    acct_write_json(os.path.join(folder, ".claude.json"), base)
+    acct_write_json(os.path.join(folder, "profile.json"), acct_meta(account))
+
+
+def acct_import(name, secret, account):
+    acct_check_name(name)
+    acct_root_ensure()
+    folder = acct_dir(name)
+    os.makedirs(folder, exist_ok=True)
+    os.chmod(folder, 0o700)
+    acct_link_shared(folder)
+    acct_write_files(folder, account)
+    cred_write(folder, secret)
+    return folder
+
+
+def acct_refresh(name):
+    folder = acct_dir(name)
+    path = os.path.join(folder, ".claude.json")
+    if not os.path.isfile(path):
+        raise UserError("У аккаунта \"%s\" нет .claude.json" % name)
+    acct_write_json(os.path.join(folder, "profile.json"), acct_meta(acct_account(name)))
+
+
+def acct_field(name, field):
+    data = load_json(os.path.join(acct_dir(name), "profile.json"), {}) or {}
+    return (data.get(field) if isinstance(data, dict) else "") or ""
+
+
+def acct_names():
+    try:
+        entries = os.listdir(acct_root())
+    except OSError:
+        return []
+    return sorted(n for n in entries if ACCT_NAME_RE.match(n) and os.path.isdir(acct_dir(n)))
+
+
+def acct_claude_bin():
+    forced = os.environ.get("CLAUDE_ACCT_CLAUDE_BIN")
+    if forced:
+        return forced
+    root = os.path.expanduser("~/.local/share/claude/versions")
+    best = None
+    try:
+        for name in os.listdir(root):
+            m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", name)
+            path = os.path.join(root, name)
+            if m and os.path.isfile(path) and os.access(path, os.X_OK):
+                key = tuple(int(x) for x in m.groups())
+                if best is None or key > best[0]:
+                    best = (key, path)
+    except OSError:
+        pass
+    if best:
+        return best[1]
+    found = shutil.which("claude")
+    if found:
+        return found
+    raise UserError("Claude Code не найден, поставь его или задай путь в CLAUDE_ACCT_CLAUDE_BIN")
+
+
+def acct_home(path):
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + "/") else path
+
+
+def acct_plan(account):
+    kind = account.get("organizationType") or ""
+    tier = account.get("organizationRateLimitTier") or account.get("rateLimitTier") or ""
+    if kind == "claude_max":
+        return "Max 20x" if "20x" in tier else "Max 5x" if "5x" in tier else "Max"
+    return ACCT_PLANS.get(kind, "")
+
+
+def acct_live_sessions(folder):
+    count = 0
+    for path in glob.glob(os.path.join(folder, "sessions", "*.json")):
+        data = load_json(path, {}) or {}
+        try:
+            pid = int((data.get("pid") if isinstance(data, dict) else 0) or os.path.basename(path).split(".")[0])
+            os.kill(pid, 0)
+            count += 1
+        except (ValueError, TypeError, ProcessLookupError, PermissionError, OverflowError):
+            pass
+    return count
+
+
+def acct_cmd_list(args):
+    active = acct_active()
+    names = acct_names()
+    if not names:
+        print("Аккаунтов нет. Сохрани текущий вход командой %s save <имя> или создай пустой через %s new <имя>" % (ACCT_PROG, ACCT_PROG))
+        return 0
+    data = acct_dirmap()
+    for name in names:
+        account = acct_account(name)
+        saved = acct_field(name, "email")
+        email = account.get("emailAddress") or saved
+        notes = []
+        bound = ",".join(acct_home(d) for d in acct_bound_dirs(name, data))
+        if bound:
+            notes.append("в папках " + bound)
+        if saved and email != saved:
+            notes.append("сохранялся для " + saved)
+        print("%s %-18s %-34s %-20s %-22s %s" % (
+            "*" if name == active else " ", name, email or "-",
+            account.get("organizationName") or acct_field(name, "organizationName") or "-",
+            account.get("organizationRateLimitTier") or acct_field(name, "rateLimitTier") or "-",
+            ", ".join(notes)))
+    return 0
+
+
+def acct_cmd_use(args):
+    name = args[0] if args else ""
+    acct_check_name(name)
+    folder = acct_dir(name)
+    if not os.path.isdir(folder):
+        print("Аккаунта \"%s\" нет" % name, file=sys.stderr)
+        acct_cmd_list([])
+        return 1
+    if not cred_exists(folder):
+        raise UserError("В аккаунте \"%s\" не выполнен вход. Войди командой %s exec %s -- auth login" % (name, ACCT_PROG, name))
+    acct_link_shared(folder)
+    acct_set_active(name)
+    print("Выбран \"%s\" (%s). Новые сессии Claude возьмут его, запущенные остаются в своем аккаунте" % (name, acct_field(name, "email") or "-"))
+    return 0
+
+
+def acct_cmd_current(args):
+    name, source = acct_resolve()
+    if not name:
+        raise UserError("Аккаунт не выбран, выбери его командой %s use <имя>" % ACCT_PROG)
+    folder = acct_require(name)
+    where = "привязан к этой папке" if source == "bound" else "выбран"
+    try:
+        proc = subprocess.run([acct_claude_bin(), "auth", "status", "--text"], env=dict(os.environ, CLAUDE_CONFIG_DIR=folder),
+                              capture_output=True, text=True, timeout=60)
+        output = (proc.stdout + proc.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        output = str(exc)
+    print("Аккаунт %s (%s)\n%s" % (name, where, output))
+    return 0
+
+
+def acct_cmd_exec(args):
+    if len(args) >= 2 and args[1] == "--" and ACCT_NAME_RE.match(args[0]) and os.path.isdir(acct_dir(args[0])):
+        name, rest = args[0], args[2:]
+    else:
+        rest = args[1:] if args and args[0] == "--" else list(args)
+        name = os.environ.get("CLAUDE_ACCT_PROFILE") or acct_resolve()[0]
+    if not name:
+        raise UserError("Аккаунт не выбран, выбери его командой %s use <имя>" % ACCT_PROG)
+    folder = acct_dir(name)
+    if not os.path.isdir(folder):
+        raise UserError("Аккаунта \"%s\" нет" % name)
+    acct_link_shared(folder)
+    binary = acct_claude_bin()
+    os.execve(binary, [binary] + rest, dict(os.environ, CLAUDE_CONFIG_DIR=folder))
+
+
+def acct_cmd_shell(args):
+    folder = acct_require(args[0] if args else "")
+    shell = os.environ.get("SHELL") or "/bin/zsh"
+    print("Открываю %s с CLAUDE_CONFIG_DIR=%s" % (shell, folder), flush=True)
+    os.execve(shell, [shell, "-l"], dict(os.environ, CLAUDE_CONFIG_DIR=folder))
+
+
+def acct_save(name=None):
+    if name and os.path.isdir(acct_dir(name)):
+        acct_check_name(name)
+        acct_refresh(name)
+        return name, False
+    secret = cred_read(None)
+    if not secret:
+        raise UserError("Входа Claude Code без аккаунта нет. Создай аккаунт командой %s new <имя> и войди в нем" % ACCT_PROG)
+    account = (acct_base_config().get("oauthAccount") or {})
+    if not name:
+        name = re.sub(r"[^A-Za-z0-9._-]", "_", (account.get("emailAddress") or "").split("@")[0] or "profile")
+    acct_check_name(name)
+    acct_import(name, secret, account)
+    acct_set_active(name)
+    return name, True
+
+
+def acct_cmd_save(args):
+    name, created = acct_save(args[0] if args else None)
+    print("Сохранил и выбрал аккаунт \"%s\"" % name if created else "Обновил данные аккаунта \"%s\"" % name)
+    return 0
+
+
+def acct_new(name, select=True):
+    acct_check_name(name)
+    acct_root_ensure()
+    folder = acct_dir(name)
+    if os.path.lexists(folder):
+        raise UserError("Аккаунт \"%s\" уже есть" % name)
+    os.makedirs(folder)
+    os.chmod(folder, 0o700)
+    acct_link_shared(folder)
+    base = acct_base_config()
+    base.pop("oauthAccount", None)
+    acct_write_json(os.path.join(folder, ".claude.json"), base)
+    cred_delete(folder)
+    if select:
+        acct_set_active(name)
+    return folder
+
+
+def acct_cmd_new(args):
+    select = True
+    if args and args[0] == "--no-select":
+        select = False
+        args = args[1:]
+    name = args[0] if args else ""
+    acct_new(name, select)
+    if select:
+        print("Создал и выбрал пустой аккаунт \"%s\". Войди командой claude auth login, потом %s sync" % (name, ACCT_PROG))
+    else:
+        print("Создал пустой аккаунт \"%s\", выбранный не менял. Войди командой %s exec %s -- auth login, потом %s sync %s" % (name, ACCT_PROG, name, ACCT_PROG, name))
+    return 0
+
+
+def acct_bind(name, target):
+    acct_require(name)
+    target = os.path.expanduser(target)
+    if not os.path.isdir(target):
+        raise UserError("Папки %s нет" % target)
+    previous = acct_lookup(target)
+    stored = os.path.realpath(target)
+    data = acct_dirmap()
+    data[stored] = name
+    acct_save_dirmap(data)
+    return stored, previous
+
+
+def acct_cmd_bind(args):
+    name = args[0] if args else ""
+    stored, previous = acct_bind(name, args[1] if len(args) > 1 else acct_cwd())
+    was = " (был \"%s\")" % previous if previous and previous != name else ""
+    print("Привязал %s к \"%s\"%s. Новые сессии Claude в этой папке и глубже возьмут \"%s\", какой бы аккаунт ни был выбран" % (stored, name, was, name))
+    return 0
+
+
+def acct_unbind(value):
+    data = acct_dirmap()
+    target = os.path.realpath(os.path.expanduser(value))
+    removed = [target] if target in data else []
+    if not removed and ACCT_NAME_RE.match(value):
+        removed = [d for d, n in data.items() if n == value]
+    if not removed:
+        raise UserError("Привязки для \"%s\" нет" % value)
+    for directory in removed:
+        del data[directory]
+    acct_save_dirmap(data)
+    return removed
+
+
+def acct_cmd_unbind(args):
+    for directory in acct_unbind(args[0] if args else acct_cwd()):
+        print("Снял привязку %s" % directory)
+    return 0
+
+
+def acct_cmd_bindings(args):
+    data = acct_dirmap()
+    if not data:
+        print("Привязок к папкам нет. Привязать можно командой %s bind <имя> [папка]" % ACCT_PROG)
+        return 0
+    for directory in sorted(data):
+        print("%-40s %s" % (acct_home(directory), data[directory]))
+    return 0
+
+
+def acct_cmd_sync(args):
+    name = args[0] if args else acct_active()
+    if args:
+        acct_require(name)
+    if not name:
+        raise UserError("Аккаунт не выбран")
+    acct_refresh(name)
+    acct_link_shared(acct_dir(name))
+    print("Данные аккаунта \"%s\" и общие ссылки обновлены" % name)
+    return 0
+
+
+def acct_cmd_doctor(args):
+    failures = 0
+    count = 0
+    try:
+        binary = acct_claude_bin()
+    except UserError as exc:
+        binary = None
+        print("FAIL %s" % exc)
+        failures += 1
+    if binary and not os.access(binary, os.X_OK):
+        print("FAIL Claude Code не запускается: %s" % binary)
+        failures += 1
+    active = acct_active()
+    for name in acct_names():
+        count += 1
+        folder = acct_dir(name)
+        email = acct_field(name, "email") or "-"
+        if not cred_exists(folder):
+            print("FAIL %s: нет входа в связке ключей (%s)" % (name, acct_service(folder)))
+            failures += 1
+            continue
+        ok = False
+        status = {}
+        if binary:
+            try:
+                proc = subprocess.run([binary, "auth", "status", "--json"], env=dict(os.environ, CLAUDE_CONFIG_DIR=folder),
+                                      capture_output=True, text=True, timeout=60)
+                status = json.loads(proc.stdout)
+                ok = bool(status.get("loggedIn"))
+            except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+                ok = False
+        if ok:
+            live = status.get("email") or email
+            print("OK   %-12s %-34s %s" % (name, live, acct_service(folder)))
+            if email != "-" and live != email:
+                print("WARN %s: вход сейчас под %s, а сохранялся для %s. Войди заново или запомни текущий вход командой sync %s" % (name, live, email, name))
+        else:
+            print("FAIL %s: Claude Code говорит, что вход не выполнен" % name)
+            failures += 1
+    if not count:
+        print("FAIL аккаунтов нет")
+        failures += 1
+    if not active or not os.path.isdir(acct_dir(active)):
+        print("FAIL аккаунт для новых сессий не выбран или пропал")
+        failures += 1
+    for directory, name in sorted(acct_dirmap().items()):
+        if not os.path.isdir(acct_dir(name)):
+            print("FAIL привязка %s: аккаунта \"%s\" нет" % (acct_home(directory), name))
+            failures += 1
+        elif not os.path.isdir(directory):
+            print("WARN привязка %s -> %s: папки нет" % (acct_home(directory), name))
+        else:
+            print("OK   %-12s %s" % ("привязка", "%s -> %s" % (acct_home(directory), name)))
+    legacy = acct_live_sessions(acct_base())
+    if legacy:
+        print("WARN без аккаунта запущено сессий Claude %d, они пишут в общую историю, их стоит перезапустить" % legacy)
+    legacy_dir = os.path.join(acct_base(), "profiles")
+    if glob.glob(os.path.join(legacy_dir, "*.json")) or os.path.exists(os.path.join(legacy_dir, ".factory-credentials.bak")):
+        print("FAIL в %s остались старые копии входа открытым текстом" % legacy_dir)
+        failures += 1
+    if failures:
+        print("Проверка: проблем %d" % failures)
+        return 1
+    print("Проверка: аккаунтов %d, все в порядке, для новых сессий выбран %s" % (count, active))
+    return 0
+
+
+def acct_trash(folder):
+    trash = os.path.expanduser("~/.Trash" if sys.platform == "darwin" else "~/.local/share/Trash/files")
+    os.makedirs(trash, exist_ok=True)
+    target = os.path.join(trash, os.path.basename(folder))
+    n = 2
+    while os.path.lexists(target):
+        target = os.path.join(trash, "%s %d" % (os.path.basename(folder), n))
+        n += 1
+    shutil.move(folder, target)
+    return target
+
+
+def acct_rm(name):
+    folder = acct_require(name)
+    cred_delete(folder)
+    acct_trash(folder)
+    data = acct_dirmap()
+    if any(n == name for n in data.values()):
+        acct_save_dirmap({d: n for d, n in data.items() if n != name})
+    if acct_active() == name:
+        os.unlink(os.path.join(acct_root(), ".active"))
+
+
+def acct_cmd_rm(args):
+    name = args[0] if args else ""
+    acct_rm(name)
+    print("Удалил аккаунт \"%s\", его папка с историей сессий лежит в Корзине" % name)
+    return 0
+
+
+def acct_cmd_migrate(args):
+    legacy_dir = os.path.join(acct_base(), "profiles")
+    files = sorted(glob.glob(os.path.join(legacy_dir, "*.json")))
+    if not files:
+        print("Старых профилей нет")
+        return 0
+    current = cred_read(None)
+    if not current:
+        raise UserError("В связке ключей нет основного входа Claude Code")
+    mcp = (json.loads(current) or {}).get("mcpOAuth", {})
+    binary = acct_claude_bin()
+    for path in files:
+        name = acct_check_name(os.path.basename(path)[:-5])
+        profile = load_json(path, {}) or {}
+        oauth = profile.get("claudeAiOauth")
+        if not oauth:
+            raise UserError("В старом профиле %s нет claudeAiOauth" % name)
+        folder = acct_import(name, json.dumps({"claudeAiOauth": oauth, "mcpOAuth": mcp}, separators=(",", ":")),
+                             profile.get("oauthAccount") or {})
+        if not cred_exists(folder):
+            raise UserError("Вход аккаунта \"%s\" не записался в связку ключей" % name)
+        proc = subprocess.run([binary, "auth", "status", "--json"], env=dict(os.environ, CLAUDE_CONFIG_DIR=folder),
+                              capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            raise UserError("Claude Code не читает перенесенный аккаунт \"%s\"" % name)
+    for path in files + [os.path.join(legacy_dir, ".factory-credentials.bak")]:
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+    print("Перенес старых профилей %d в отдельные папки со своим входом в связке ключей" % len(files))
+    return 0
+
+
+ACCT_USAGE = """switchboard acct, аккаунты Claude Code в терминале
+
+  list                         аккаунты, * значит выбран для новых сессий
+  use <имя>                    выбрать аккаунт для новых сессий
+  current                      аккаунт для этой папки и состояние входа
+  exec [имя --] [аргументы]    запустить claude в аккаунте
+  shell <имя>                  открыть оболочку в аккаунте
+  save [имя]                   сохранить текущий вход Claude Code как аккаунт
+  new [--no-select] <имя>      создать пустой аккаунт, потом войти в нем
+  bind <имя> [папка]           брать аккаунт в папке и глубже (по умолчанию текущая)
+  unbind [папка|имя]           снять привязку к папке
+  bindings                     привязки к папкам
+  sync [имя]                   обновить данные аккаунта и общие ссылки
+  doctor                       проверить аккаунты, связку ключей и привязки
+  rm <имя>                     удалить аккаунт, папка уходит в Корзину
+  migrate                      перенести старые профили из ~/.claude/profiles
+
+Аккаунт для новой сессии берется так. Сначала имя из exec <имя> --, потом
+CLAUDE_ACCT_PROFILE, потом самая глубокая привязка к папке, потом выбранный.
+Запущенные сессии остаются в аккаунте, с которым стартовали. Обертка в .zshrc
+
+  claude() { switchboard acct exec -- "$@"; }
+
+Под именем claude-acct (симлинк на switchboard) команды те же без слова acct"""
+
+ACCT_COMMANDS = {
+    "list": acct_cmd_list, "ls": acct_cmd_list,
+    "use": acct_cmd_use, "switch": acct_cmd_use,
+    "current": acct_cmd_current, "whoami": acct_cmd_current,
+    "exec": acct_cmd_exec, "run": acct_cmd_exec,
+    "shell": acct_cmd_shell,
+    "save": acct_cmd_save,
+    "new": acct_cmd_new, "add": acct_cmd_new,
+    "bind": acct_cmd_bind,
+    "unbind": acct_cmd_unbind,
+    "bindings": acct_cmd_bindings, "binds": acct_cmd_bindings,
+    "sync": acct_cmd_sync,
+    "doctor": acct_cmd_doctor,
+    "rm": acct_cmd_rm, "remove": acct_cmd_rm, "delete": acct_cmd_rm,
+    "migrate": acct_cmd_migrate,
+}
+
+
+def acct_main(argv, prog="switchboard acct"):
+    global ACCT_PROG
+    ACCT_PROG = prog
+    cmd = argv[0] if argv else ""
+    if cmd in ("", "-h", "--help", "help"):
+        print(ACCT_USAGE)
+        return 0
+    fn = ACCT_COMMANDS.get(cmd)
+    if fn is None:
+        print("%s: команды \"%s\" нет, список дает %s --help" % (prog, cmd, prog), file=sys.stderr)
+        return 1
+    try:
+        acct_root_ensure()
+        return fn(argv[1:]) or 0
+    except UserError as exc:
+        print("%s: %s" % (prog, exc), file=sys.stderr)
+        return 1
+
+
+def acct_wrapper():
+    pattern = re.compile(r"\bacct\s+(exec|run)\b|claude-acct\s+(exec|run)\b")
+    for name in SHELL_FILES:
+        try:
+            with open(os.path.expanduser(name), encoding="utf-8", errors="replace") as f:
+                if pattern.search(f.read(400000)):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def acct_cli():
+    path = os.environ.get("PATH", "") + os.pathsep + os.path.expanduser("~/.local/bin")
+    found = shutil.which("switchboard", path=path)
+    if found and os.path.realpath(found) == os.path.realpath(__file__):
+        return "switchboard"
+    return shlex.quote(os.path.realpath(__file__))
+
+
+def accounts_state():
+    active = acct_active()
+    data = acct_dirmap()
+    items = []
+    for name in acct_names():
+        folder = acct_dir(name)
+        account = acct_account(name)
+        meta = load_json(os.path.join(folder, "profile.json"), {}) or {}
+        email = account.get("emailAddress") or meta.get("email") or ""
+        has_cred = cred_exists(folder)
+        saved = meta.get("email") or ""
+        if email and has_cred and not saved:
+            try:
+                acct_refresh(name)
+                saved = email
+            except (UserError, OSError):
+                pass
+        items.append({
+            "name": name,
+            "email": email,
+            "org": account.get("organizationName") or meta.get("organizationName") or "",
+            "plan": acct_plan(account or meta),
+            "uuid": account.get("accountUuid") or meta.get("accountUuid") or "",
+            "active": name == active,
+            "logged_in": bool(has_cred and email),
+            "dirs": [{"path": d, "short": acct_home(d), "missing": not os.path.isdir(d)} for d in acct_bound_dirs(name, data)],
+            "sessions": acct_live_sessions(folder),
+            "saved_email": saved if saved and email and saved != email else "",
+        })
+    base_account = acct_base_config().get("oauthAccount") or {}
+    known = {i["uuid"] for i in items if i["uuid"]}
+    loose = None
+    if base_account.get("emailAddress") and base_account.get("accountUuid") not in known and cred_exists(None):
+        loose = {"email": base_account.get("emailAddress"), "plan": acct_plan(base_account), "org": base_account.get("organizationName") or ""}
+    stray = [{"path": d, "short": acct_home(d), "name": n} for d, n in sorted(data.items()) if not os.path.isdir(acct_dir(n))]
+    return {"accounts": items, "active": active if active and os.path.isdir(acct_dir(active)) else "", "loose": loose,
+            "stray": stray, "wrapper": acct_wrapper(), "wrapper_line": "claude() { %s acct exec -- \"$@\"; }" % acct_cli(),
+            "generated_at": time.time()}
+
+
+def acct_run_in_terminal(name, args, title):
+    run_dir = os.path.join(CONF_DIR, "run")
+    os.makedirs(run_dir, mode=0o700, exist_ok=True)
+    for old in glob.glob(os.path.join(run_dir, "*.command")):
+        try:
+            if time.time() - os.path.getmtime(old) > 3600:
+                os.unlink(old)
+        except OSError:
+            pass
+    if sys.platform != "darwin":
+        raise UserError("Терминал открывается только на macOS, запусти сам switchboard acct exec %s -- %s" % (name, " ".join(args)))
+    path = os.path.join(run_dir, "%s-%s.command" % (name, secrets.token_hex(4)))
+    script = os.path.realpath(__file__)
+    lines = [
+        "#!/bin/sh",
+        "rm -f \"$0\"",
+        "printf '\\033]0;%%s\\007' %s" % shlex.quote(title),
+        "cd ~ || exit 1",
+        "exec %s -I %s acct exec %s -- %s" % (shlex.quote(sys.executable), shlex.quote(script), shlex.quote(name),
+                                                " ".join(shlex.quote(a) for a in args)),
+    ]
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+    os.chmod(path, 0o700)
+    subprocess.run(["open", path], check=True, timeout=20)
+
+
+def api_acct_use(body):
+    name = body.get("name") or ""
+    folder = acct_require(name)
+    if not cred_exists(folder):
+        raise UserError("В аккаунте \"%s\" не выполнен вход" % name)
+    acct_link_shared(folder)
+    acct_set_active(name)
+    return {"message": "Новые сессии откроются в \"%s\"" % name}
+
+
+def api_acct_bind(body):
+    name = body.get("name") or ""
+    stored, previous = acct_bind(name, body.get("dir") or "")
+    was = ", раньше там был \"%s\"" % previous if previous and previous != name else ""
+    return {"message": "%s теперь в \"%s\"%s" % (acct_home(stored), name, was)}
+
+
+def api_acct_unbind(body):
+    removed = acct_unbind(body.get("dir") or "")
+    return {"message": "Снял привязку %s" % ", ".join(acct_home(d) for d in removed)}
+
+
+def api_acct_new(body):
+    name = body.get("name") or ""
+    acct_new(name, select=False)
+    acct_run_in_terminal(name, ["auth", "login"], "Вход в %s" % name)
+    return {"message": "Создал \"%s\", войди в открывшемся окне Терминала" % name}
+
+
+def api_acct_login(body):
+    name = body.get("name") or ""
+    acct_require(name)
+    acct_run_in_terminal(name, ["auth", "login"], "Вход в %s" % name)
+    return {"message": "Войди в \"%s\" в открывшемся окне Терминала" % name}
+
+
+def api_acct_claude(body):
+    name = body.get("name") or ""
+    acct_require(name)
+    acct_run_in_terminal(name, [], "Claude %s" % name)
+    return {"message": "Открыл claude в \"%s\"" % name}
+
+
+def api_acct_save(body):
+    name, created = acct_save((body.get("name") or "").strip() or None)
+    return {"message": "Сохранил вход как \"%s\"" % name}
+
+
+def api_acct_sync(body):
+    name = body.get("name") or ""
+    acct_require(name)
+    acct_refresh(name)
+    acct_link_shared(acct_dir(name))
+    return {"message": "Обновил \"%s\"" % name}
+
+
+def api_acct_rm(body):
+    name = body.get("name") or ""
+    acct_rm(name)
+    return {"message": "Удалил \"%s\", папка с историей в Корзине" % name}
+
+
+ACCT_ACTIONS = {
+    "/api/accounts/use": api_acct_use,
+    "/api/accounts/bind": api_acct_bind,
+    "/api/accounts/unbind": api_acct_unbind,
+    "/api/accounts/new": api_acct_new,
+    "/api/accounts/login": api_acct_login,
+    "/api/accounts/claude": api_acct_claude,
+    "/api/accounts/save": api_acct_save,
+    "/api/accounts/sync": api_acct_sync,
+    "/api/accounts/rm": api_acct_rm,
+}
+ACCT_LOCK = threading.Lock()
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog="switchboard",
@@ -2140,6 +3020,7 @@ def build_parser():
     b = sub.add_parser("bridge", help="мост с Codex: состояние и переписка, перезапуск, журнал ошибок")
     b.add_argument("action", nargs="?", choices=("status", "restart", "log"), default="status")
     b.add_argument("--json", action="store_true")
+    sub.add_parser("acct", help="аккаунты Claude Code в терминале, выбор для новых сессий и привязка к папкам, подробно в switchboard acct --help")
     u = sub.add_parser("ui", help="веб-интерфейс на 127.0.0.1")
     u.add_argument("--port", type=int, default=8765, help="порт, 0 = любой свободный (по умолчанию 8765)")
     u.add_argument("--no-open", action="store_true", help="не открывать браузер")
@@ -2162,6 +3043,10 @@ COMMANDS = {
 
 
 def main(argv):
+    if os.path.basename(sys.argv[0]) == "claude-acct":
+        return acct_main(argv, "claude-acct")
+    if argv and argv[0] == "acct":
+        return acct_main(argv[1:])
     if argv and argv[0] == "--scan-json":
         sys.stdout.write(json.dumps(scan_local(), ensure_ascii=True))
         return 0
@@ -2320,6 +3205,32 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
 .msg.open .mt { max-height: none; }
 .more { color: var(--muted); font-size: 12px; margin-top: 4px; }
 .legend i.warn { border-top: 2.25px dashed var(--warn); }
+.accts { display: grid; grid-template-columns: repeat(auto-fill, minmax(340px, 1fr)); gap: 16px; align-items: start; }
+.ac { background: var(--card); border: 1px solid var(--line); border-radius: 14px; box-shadow: var(--shadow); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.ac.main { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-weak); }
+.ac.add { border-style: dashed; box-shadow: none; background: transparent; }
+.ahead { display: flex; align-items: center; gap: 12px; }
+.ahead .t { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.ahead b { font-size: 15px; font-weight: 650; }
+.ac .sub { color: var(--muted); font-size: 12.5px; overflow-wrap: anywhere; }
+.ac .muted { color: var(--muted); font-size: 12.5px; }
+.arow { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.arow.foot { border-top: 1px solid var(--line); padding-top: 10px; margin-top: 2px; }
+.arow input { font: inherit; font-size: 13px; padding: 4px 9px; border: 1px solid var(--line); border-radius: 8px; background: var(--card); color: var(--text); min-width: 0; flex: 1; outline: none; }
+.arow input:focus { border-color: var(--accent); }
+.dirs { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.dirchip { display: inline-flex; align-items: center; font-size: 12.5px; padding: 1px 2px 1px 10px; border: 1px solid var(--line); border-radius: 20px; background: var(--node); }
+.dirchip.missing { color: var(--warn); border-color: var(--warn); }
+.dirchip button { border: 0; background: transparent; padding: 0 7px; color: var(--muted); font-size: 14px; line-height: 1.2; }
+.dirchip button:hover { color: var(--err); }
+.ac .prob { color: var(--err); font-size: 12.5px; flex: 1; }
+.ac .drift { color: var(--warn); font-size: 12.5px; flex: 1; min-width: 0; }
+.ac .tag, .sess .main { font-size: 11.5px; font-weight: 550; color: var(--accent); border: 1px solid var(--accent); border-radius: 20px; padding: 0 8px; white-space: nowrap; }
+.sess .main { margin-left: 6px; vertical-align: 1px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+button.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+button.ghost:hover:not(:disabled) { border-color: var(--line); color: var(--text); }
+.hint code { font-family: var(--mono); font-size: 12.5px; background: var(--node); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
 .legend i.idle { border-top: 2.25px solid var(--tree); }
 @media (max-width: 980px) {
   .board, .board.pair { grid-template-columns: 1fr; gap: 18px; }
@@ -2335,6 +3246,7 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
   <div class="top">
     <nav class="tabs" id="tabs" role="tablist">
       <button data-tab="browsers" class="on" role="tab" aria-selected="true">Браузеры Chrome</button>
+      <button data-tab="accounts" role="tab" aria-selected="false">Аккаунты Claude</button>
       <button data-tab="bridge" role="tab" aria-selected="false">Мост с Codex<span class="badge" id="badge" title="Мост требует внимания" hidden></span></button>
     </nav>
     <div class="grow"></div>
@@ -2355,6 +3267,10 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
       <span><i class="bad"></i>не работает</span>
       <span><span class="dotl"></span>профиль открыт</span>
     </div>
+  </section>
+  <section id="view-accounts" hidden>
+    <div class="hint idle" id="ahint"></div>
+    <div class="accts" id="accts"></div>
   </section>
   <section id="view-bridge" hidden>
     <div class="bcard" id="bcard"></div>
@@ -2413,7 +3329,7 @@ async function api(path, body) {
 }
 
 let tab = "browsers";
-const statuses = {browsers: ["Загружаю", true], bridge: ["", false]};
+const statuses = {browsers: ["Загружаю", true], accounts: ["", false], bridge: ["", false]};
 
 function showStatus() {
   $("status-text").textContent = statuses[tab][0];
@@ -2469,7 +3385,7 @@ function sessHtml(s) {
   }
   return '<div class="sess" data-session="' + esc(s.id) + '" tabindex="0" role="button" aria-pressed="false">' +
     '<span class="port" data-port="' + esc(s.id) + '" title="Потяни к браузеру"></span>' +
-    "<b>" + esc(s.title) + "</b>" +
+    "<b>" + esc(s.title) + (s.main ? '<span class="main" title="claude в терминале открывается в этом аккаунте">основной</span>' : "") + "</b>" +
     (s.email ? '<div class="sub">' + esc(s.email) + "</div>" : "") +
     (link ? '<div class="link">' + link + "</div>" : "") + prob + "</div>";
 }
@@ -2798,7 +3714,7 @@ $("hint").addEventListener("click", (e) => {
   else if (btn.hasAttribute("data-dismiss")) { notice = null; renderHint(); }
 });
 
-const TABS = {browsers: "Claude in Chrome", bridge: "Мост Claude и Codex"};
+const TABS = {browsers: "Claude in Chrome", accounts: "Аккаунты Claude", bridge: "Мост Claude и Codex"};
 const STATUS = {queued: "ждет уведомления", notified: "уведомление доставлено", read: "прочитано, ответа нет", acknowledged: "обработано", paused: "доставка на паузе"};
 const bboard = $("bboard");
 let bstate = null;
@@ -2835,8 +3751,12 @@ function showTab(name) {
   });
   $("view-browsers").hidden = name !== "browsers";
   $("view-bridge").hidden = name !== "bridge";
+  $("view-accounts").hidden = name !== "accounts";
   showStatus();
-  if (name === "bridge") {
+  if (name === "accounts") {
+    if (astate) renderAccounts();
+    loadAccounts(Boolean(astate));
+  } else if (name === "bridge") {
     if (bstate) renderBridge();
     loadBridge(Boolean(bstate));
   } else {
@@ -3067,12 +3987,210 @@ new ResizeObserver(() => requestAnimationFrame(drawLines)).observe(board);
 new ResizeObserver(() => requestAnimationFrame(drawBLines)).observe(bboard);
 window.addEventListener("focus", () => {
   if (tab === "browsers") load(Date.now() - lastLive > 30000);
+  if (tab === "accounts") loadAccounts(true);
   if (tab === "bridge" && Date.now() - bLoadedAt > 15000) loadBridge(true);
 });
 window.addEventListener("hashchange", () => showTab(location.hash.slice(1)));
 $("refresh").addEventListener("click", () => {
   if (tab === "bridge") loadBridge(false);
+  else if (tab === "accounts") loadAccounts(false);
   else load(true);
+});
+
+let astate = null;
+let aloading = false;
+let aacting = false;
+let aLoadedAt = 0;
+let aedit = null;
+
+function setAStatus(text, spin) {
+  statuses.accounts = [text, Boolean(spin)];
+  showStatus();
+}
+
+async function loadAccounts(quiet) {
+  if (aloading || aacting) return;
+  aloading = true;
+  if (!quiet) setAStatus("Проверяю аккаунты", true);
+  try {
+    astate = await api("/api/accounts");
+    aLoadedAt = Date.now();
+    renderAccounts();
+    setAStatus("Обновлено в " + fmtTime(astate.generated_at), false);
+  } catch (e) {
+    setAStatus(e.message, false);
+  } finally {
+    aloading = false;
+  }
+}
+
+async function aact(path, body) {
+  if (aacting) return;
+  aacting = true;
+  setAStatus("Применяю", true);
+  try {
+    const r = await api(path, body);
+    if (r.message) toast(r.message);
+    aedit = null;
+  } catch (e) {
+    toast(e.message, "err");
+  } finally {
+    aacting = false;
+  }
+  await loadAccounts(true);
+  if (path === "/api/accounts/use" || path === "/api/accounts/rm" || path === "/api/accounts/save") load(false);
+}
+
+function acctTone(name) {
+  let n = 0;
+  for (const ch of name) n += ch.charCodeAt(0);
+  return n % 6;
+}
+
+function sessionsText(n) {
+  return n ? "запущено " + n + " " + plural(n, "сессия", "сессии", "сессий") : "";
+}
+
+function dirEditor(name) {
+  return '<div class="arow"><input id="aedit" placeholder="~/папка" autocomplete="off" spellcheck="false">' +
+    '<button class="primary" data-abind="' + esc(name) + '">Привязать</button><button data-acancel>Отмена</button></div>';
+}
+
+function acctHtml(a) {
+  const head = '<div class="ahead"><span class="av t' + acctTone(a.name) + '">' + esc(a.name.slice(0, 1).toUpperCase()) + "</span>" +
+    '<span class="t"><b>' + esc(a.name) + "</b>" + (a.email ? '<span class="sub">' + esc(a.email) + "</span>" : "") + "</span>" +
+    (a.active ? '<span class="tag">Основной</span>' : a.logged_in ? '<button data-ause="' + esc(a.name) + '">Сделать основным</button>' : "") + "</div>";
+  const about = [a.plan, a.org, sessionsText(a.sessions)].filter(Boolean).join(" · ");
+  const dirs = a.dirs.map((d) => '<span class="dirchip' + (d.missing ? " missing" : "") + '" title="' + esc(d.missing ? "Папки больше нет" : d.path) + '">' +
+    esc(d.short) + '<button data-aunbind="' + esc(d.path) + '" title="Снять привязку">×</button></span>').join("");
+  const editing = aedit && aedit.kind === "dir" && aedit.name === a.name;
+  const dirRow = editing ? dirEditor(a.name) :
+    '<div class="dirs">' + dirs + '<button class="ghost" data-apick="' + esc(a.name) + '" title="В этой папке и глубже claude возьмет этот аккаунт">+ Папка</button></div>';
+  const prob = !a.logged_in ? '<div class="prob">Вход не выполнен</div>' : a.saved_email
+    ? '<div class="arow"><span class="drift">Сохранялся для ' + esc(a.saved_email) + ", а вход сейчас в другом аккаунте</span>" +
+      '<button class="ghost" data-async="' + esc(a.name) + '" title="Запомнить текущий вход как правильный">Оставить так</button></div>'
+    : "";
+  const main = a.logged_in
+    ? '<button data-aclaude="' + esc(a.name) + '">Открыть claude</button><button data-alogin="' + esc(a.name) + '">Войти заново</button>'
+    : '<button class="primary" data-alogin="' + esc(a.name) + '">Войти</button>';
+  const acts = '<div class="arow foot">' + main + '<span class="grow"></span><button class="ghost" data-arm="' + esc(a.name) + '">Удалить</button></div>';
+  return '<div class="ac' + (a.active ? " main" : "") + '">' + head + (about ? '<div class="sub">' + esc(about) + "</div>" : "") + dirRow + prob + acts + "</div>";
+}
+
+function looseHtml(l) {
+  const editing = aedit && aedit.kind === "save";
+  const body = editing
+    ? '<div class="arow"><input id="aedit" placeholder="имя латиницей" autocomplete="off" spellcheck="false">' +
+      '<button class="primary" data-asave>Сохранить</button><button data-acancel>Отмена</button></div>'
+    : '<div class="arow"><span class="grow"></span><button data-asaveform>Сохранить как аккаунт</button></div>';
+  return '<div class="ac add"><div class="ahead"><span class="t"><b>Вход без аккаунта</b><span class="sub">' + esc(l.email) +
+    (l.plan ? " · " + esc(l.plan) : "") + "</span></span></div>" + body + "</div>";
+}
+
+function addHtml() {
+  const editing = aedit && aedit.kind === "new";
+  const body = editing
+    ? '<div class="arow"><input id="aedit" placeholder="имя латиницей" autocomplete="off" spellcheck="false">' +
+      '<button class="primary" data-anew>Создать и войти</button><button data-acancel>Отмена</button></div>'
+    : '<div class="arow"><button data-anewform>+ Добавить аккаунт</button></div>';
+  return '<div class="ac add">' + body + "</div>";
+}
+
+function renderAccounts() {
+  if (!astate) return;
+  const h = $("ahint");
+  const active = astate.accounts.find((a) => a.active);
+  let html;
+  if (!astate.wrapper) {
+    html = "<span>Чтобы claude в терминале брал выбранный аккаунт, добавь в ~/.zshrc строку <code>" + esc(astate.wrapper_line) + "</code></span>" +
+      '<span class="grow"></span><button data-acopy>Скопировать</button>';
+    h.className = "hint";
+  } else if (active) {
+    html = "<span>Новые сессии claude откроются в <b>" + esc(active.name) + "</b>, а в привязанных папках в аккаунте папки</span>";
+    h.className = "hint idle";
+  } else if (astate.accounts.length) {
+    html = "<span>Основной аккаунт не выбран, поэтому claude в терминале не запустится</span>";
+    h.className = "hint";
+  } else {
+    html = "<span>Аккаунтов пока нет</span>";
+    h.className = "hint idle";
+  }
+  if (h.dataset.html !== html) {
+    h.dataset.html = html;
+    h.innerHTML = html;
+  }
+  const cards = astate.accounts.map(acctHtml);
+  if (astate.loose) cards.push(looseHtml(astate.loose));
+  cards.push(addHtml());
+  const box = $("accts");
+  const next = cards.join("");
+  if (box.dataset.html === next) return;
+  box.dataset.html = next;
+  box.innerHTML = next;
+  const input = $("aedit");
+  if (input) {
+    if (aedit && aedit.value) input.value = aedit.value;
+    input.focus();
+  }
+}
+
+function pickFolder(name) {
+  const native = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.pickFolder;
+  if (native) {
+    native.postMessage(name);
+    return;
+  }
+  aedit = {kind: "dir", name};
+  renderAccounts();
+}
+
+window.folderPicked = (name, path) => {
+  if (path) aact("/api/accounts/bind", {name, dir: path});
+};
+
+window.refreshAccounts = () => {
+  loadAccounts(true);
+  load(false);
+};
+
+function editValue() {
+  const input = $("aedit");
+  return input ? input.value.trim() : "";
+}
+
+$("accts").addEventListener("click", (e) => {
+  const btn = e.target.closest("button");
+  if (!btn || aacting) return;
+  const d = btn.dataset;
+  if (d.ause) aact("/api/accounts/use", {name: d.ause});
+  else if (d.aunbind) aact("/api/accounts/unbind", {dir: d.aunbind});
+  else if (d.apick) pickFolder(d.apick);
+  else if (d.abind !== undefined) { const v = editValue(); if (v) aact("/api/accounts/bind", {name: d.abind, dir: v}); }
+  else if (d.alogin) aact("/api/accounts/login", {name: d.alogin});
+  else if (d.aclaude) aact("/api/accounts/claude", {name: d.aclaude});
+  else if (d.async) aact("/api/accounts/sync", {name: d.async});
+  else if (d.arm) toast("Удалить \"" + d.arm + "\"? Папка с историей уйдет в Корзину, вход сотрется из связки ключей", "warn", {label: "Удалить", run: () => aact("/api/accounts/rm", {name: d.arm})});
+  else if (d.anewform !== undefined) { aedit = {kind: "new"}; renderAccounts(); }
+  else if (d.anew !== undefined) { const v = editValue(); if (v) aact("/api/accounts/new", {name: v}); }
+  else if (d.asaveform !== undefined) { aedit = {kind: "save"}; renderAccounts(); }
+  else if (d.asave !== undefined) aact("/api/accounts/save", {name: editValue()});
+  else if (d.acancel !== undefined) { aedit = null; renderAccounts(); }
+});
+
+$("accts").addEventListener("keydown", (e) => {
+  if (e.target.id !== "aedit") return;
+  if (e.key === "Escape") { aedit = null; renderAccounts(); return; }
+  if (e.key !== "Enter") return;
+  const btn = e.target.parentElement.querySelector("button.primary");
+  if (btn) btn.click();
+});
+
+$("accts").addEventListener("input", (e) => {
+  if (e.target.id === "aedit" && aedit) aedit.value = e.target.value;
+});
+
+$("ahint").addEventListener("click", (e) => {
+  if (e.target.closest("[data-acopy]")) copyText(astate.wrapper_line).then(() => toast("Строка скопирована"), () => toast(astate.wrapper_line, "warn"));
 });
 setInterval(() => {
   if (tab === "bridge" && document.visibilityState === "visible" && Date.now() - bLoadedAt > 20000) loadBridge(true);

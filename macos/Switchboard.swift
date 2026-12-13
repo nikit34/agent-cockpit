@@ -29,6 +29,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     var bridgeLog = false
     var checking = false
     var restarting = false
+    let accountsMenu = NSMenu()
+    var accountsItem: NSMenuItem!
 
     func applicationWillFinishLaunching(_ notification: Notification) {
         if let event = NSAppleEventManager.shared().currentAppleEvent,
@@ -74,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func buildWindow() {
         let config = WKWebViewConfiguration()
         config.userContentController.add(self, name: "copy")
+        config.userContentController.add(self, name: "pickFolder")
         webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = self
         window = NSWindow(
@@ -135,7 +138,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         main.addItem(viewItem)
         let viewMenu = NSMenu(title: "Вид")
         viewMenu.addItem(withTitle: "Браузеры Chrome", action: #selector(openBrowsers), keyEquivalent: "1")
-        viewMenu.addItem(withTitle: "Мост с Codex", action: #selector(openBridge), keyEquivalent: "2")
+        viewMenu.addItem(withTitle: "Аккаунты Claude", action: #selector(openAccounts), keyEquivalent: "2")
+        viewMenu.addItem(withTitle: "Мост с Codex", action: #selector(openBridge), keyEquivalent: "3")
         viewItem.submenu = viewMenu
         let windowItem = NSMenuItem()
         main.addItem(windowItem)
@@ -167,6 +171,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         bridge.target = self
         menu.addItem(bridge)
         menu.addItem(.separator())
+        accountsItem = NSMenuItem(title: "Аккаунт в терминале", action: nil, keyEquivalent: "")
+        accountsMenu.autoenablesItems = false
+        accountsItem.submenu = accountsMenu
+        menu.addItem(accountsItem)
+        fillAccounts(nil)
+        menu.addItem(.separator())
         restartItem = NSMenuItem(title: "Перезапустить мост", action: #selector(restartBridge), keyEquivalent: "")
         restartItem.target = self
         menu.addItem(restartItem)
@@ -187,6 +197,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func menuWillOpen(_ menu: NSMenu) {
         updateLoginItem()
         refreshHealth()
+        refreshAccounts()
+    }
+
+    func refreshAccounts() {
+        guard serverURL != nil else { return }
+        call("/api/accounts", post: false) { [weak self] result, _ in
+            self?.fillAccounts(result)
+        }
+    }
+
+    func fillAccounts(_ state: [String: Any]?) {
+        accountsMenu.removeAllItems()
+        let accounts = state?["accounts"] as? [[String: Any]] ?? []
+        for account in accounts {
+            let name = account["name"] as? String ?? ""
+            let email = account["email"] as? String ?? ""
+            let item = NSMenuItem(title: email.isEmpty ? name : "\(name)   \(email)", action: #selector(useAccount(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = name
+            item.state = account["active"] as? Bool == true ? .on : .off
+            item.isEnabled = account["logged_in"] as? Bool == true
+            accountsMenu.addItem(item)
+        }
+        if accounts.isEmpty {
+            let empty = NSMenuItem(title: state == nil ? "Загружаю" : "Аккаунтов нет", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            accountsMenu.addItem(empty)
+        }
+        accountsMenu.addItem(.separator())
+        let open = NSMenuItem(title: "Все аккаунты", action: #selector(openAccounts), keyEquivalent: "")
+        open.target = self
+        accountsMenu.addItem(open)
+        if let active = accounts.first(where: { $0["active"] as? Bool == true })?["name"] as? String {
+            accountsItem.title = "Аккаунт в терминале → \(active)"
+        } else {
+            accountsItem.title = "Аккаунт в терминале"
+        }
+    }
+
+    @objc func useAccount(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        call("/api/accounts/use", post: true, body: ["name": name]) { [weak self] _, error in
+            guard let self = self else { return }
+            if let error = error {
+                self.alert("Аккаунт не переключился", error)
+            }
+            self.refreshAccounts()
+            self.webView.evaluateJavaScript("window.refreshAccounts && window.refreshAccounts()", completionHandler: nil)
+        }
+    }
+
+    @objc func openAccounts() {
+        showWindow(tab: "accounts")
     }
 
     func updateItems() {
@@ -209,7 +272,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         statusItem.button?.setAccessibilityLabel(title)
     }
 
-    func call(_ path: String, post: Bool, done: @escaping ([String: Any]?, String?) -> Void) {
+    func call(_ path: String, post: Bool, body: [String: Any] = [:], done: @escaping ([String: Any]?, String?) -> Void) {
         guard let base = serverURL, let url = URL(string: path, relativeTo: base) else {
             done(nil, "Claude Switchboard еще запускается")
             return
@@ -220,7 +283,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         if post {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = Data("{}".utf8)
+            request.httpBody = (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{}".utf8)
         }
         URLSession.shared.dataTask(with: request) { data, response, error in
             var object: [String: Any]?
@@ -456,6 +519,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         }
         updateItems()
         refreshHealth()
+        refreshAccounts()
     }
 
     func serverExited(_ status: Int32) {
@@ -475,6 +539,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         NSApp.terminate(nil)
     }
 
+    func pickFolder(for name: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = false
+        panel.prompt = "Привязать"
+        panel.message = "В этой папке и глубже claude будет открываться в аккаунте \(name)"
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        panel.beginSheetModal(for: window) { [weak self] response in
+            guard response == .OK, let url = panel.url,
+                  let data = try? JSONSerialization.data(withJSONObject: [name, url.path]),
+                  let args = String(data: data, encoding: .utf8) else { return }
+            self?.webView.evaluateJavaScript("window.folderPicked(...\(args))", completionHandler: nil)
+        }
+    }
+
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
         let url = navigationAction.request.url
         if url?.scheme == "about" || (url?.host == "127.0.0.1" && url?.port == serverURL?.port) {
@@ -485,6 +566,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "pickFolder", let name = message.body as? String {
+            pickFolder(for: name)
+            return
+        }
         guard message.name == "copy", let text = message.body as? String else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
