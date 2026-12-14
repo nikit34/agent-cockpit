@@ -561,7 +561,7 @@ def config_dirs_from_shell():
     return out
 
 
-def config_dirs_from_processes():
+def claude_process_envs():
     out = []
     if sys.platform == "linux":
         for env_file in glob.glob("/proc/[0-9]*/environ"):
@@ -573,7 +573,7 @@ def config_dirs_from_processes():
                     env = f.read().split(b"\0")
             except OSError:
                 continue
-            out += [expand_dir(v[18:].decode("utf-8", "replace")) for v in env if v.startswith(b"CLAUDE_CONFIG_DIR=")]
+            out.append(" ".join(v.decode("utf-8", "replace") for v in env if v))
         return out
     if sys.platform != "darwin":
         return out
@@ -587,7 +587,38 @@ def config_dirs_from_processes():
                              capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
         return out
-    return [expand_dir(m.group(1)) for m in re.finditer(r"(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)", env)]
+    return [line for line in env.splitlines() if line.strip()]
+
+
+def config_dirs_from_processes(envs=None):
+    envs = claude_process_envs() if envs is None else envs
+    return [expand_dir(m.group(1)) for env in envs for m in re.finditer(r"(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)", env)]
+
+
+def default_login_processes(envs=None):
+    envs = claude_process_envs() if envs is None else envs
+    home = os.path.realpath(os.path.expanduser("~/.claude"))
+    count = 0
+    for env in envs:
+        if re.search(r"(?:^|\s)CLAUDE_CODE_ENTRYPOINT=claude-desktop(?:\s|$)", env):
+            continue
+        dirs = [os.path.realpath(expand_dir(m.group(1))) for m in re.finditer(r"(?:^|\s)CLAUDE_CONFIG_DIR=(\S+)", env)]
+        if not dirs or dirs[-1] == home:
+            count += 1
+    return count
+
+
+def default_login_needed(configs):
+    names = set(acct_names())
+    if not names:
+        return True
+    code = next((c for c in configs if c["name"] == "code"), None)
+    if not code or code.get("paired_id"):
+        return True
+    accounts = {c.get("account_uuid") for c in configs if c["name"] in names and c.get("account_uuid")}
+    if code.get("account_uuid") and code["account_uuid"] not in accounts:
+        return True
+    return default_login_processes() > 0
 
 
 def has_account(path):
@@ -1447,6 +1478,8 @@ def ui_state(offline, scanned=None):
             "browsers": [browser_view(r, h) for r in records if r["host"] == h["name"]],
         })
     app_email = next((c.get("email") for c in configs if c["name"] == "desktop"), None)
+    if not default_login_needed(configs):
+        configs = [c for c in configs if c["name"] != "code"]
     nodes = [session_node(c, records, app_email) for c in configs]
     main_acct = acct_active()
     for node in nodes:
