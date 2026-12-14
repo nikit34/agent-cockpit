@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures
+import filecmp
 import getpass
 import glob
 import hashlib
@@ -13,12 +14,14 @@ import re
 import secrets
 import shlex
 import shutil
+import signal
 import socket
 import sqlite3
 import struct
 import subprocess
 import sys
 import tempfile
+import termios
 import threading
 import time
 import urllib.parse
@@ -2122,6 +2125,20 @@ ACCT_SHARED = (
     "settings.json", "settings.local.json", "CLAUDE.md", "RTK.md", "keybindings.json",
     "hooks", "plugins", "agents", "skills", "rules", "commands", "ide", "paste-cache", "cache", "downloads",
 )
+ACCT_SESSION_STATE = (
+    "projects", "file-history", "todos", "tasks", "plans", "session-env", "shell-snapshots", "history.jsonl",
+)
+ACCT_SUBCOMMANDS = {
+    "accept-program", "agents", "attach", "auth", "auto-mode", "config", "daemon", "doctor", "gateway", "import",
+    "install", "logs", "mcp", "migrate-installer", "plugin", "plugins", "purge", "remote-control", "respawn", "rm",
+    "setup-token", "update", "upgrade",
+}
+ACCT_ONE_SHOT = {"-p", "--print", "-v", "--version", "-h", "--help", "--bg"}
+ACCT_KEEP_FLAGS = {
+    "--model": 1, "--permission-mode": 1, "--effort": 1, "--agent": 1, "--settings": 1,
+    "--dangerously-skip-permissions": 0, "--allow-dangerously-skip-permissions": 0, "--chrome": 0, "--no-chrome": 0,
+    "--ide": 0, "--verbose": 0,
+}
 ACCT_DEFAULT_SERVICE = "Claude Code-credentials"
 ACCT_PLANS = {"claude_team": "Team", "claude_enterprise": "Enterprise", "claude_pro": "Pro"}
 
@@ -2320,6 +2337,266 @@ def acct_link_shared(folder):
                 os.symlink(source, target)
         elif not os.path.exists(target):
             os.symlink(source, target)
+    return acct_share_state(folder)
+
+
+def acct_unshared(folder):
+    base = acct_base()
+    out = []
+    for item in ACCT_SESSION_STATE:
+        target = os.path.join(folder, item)
+        if os.path.islink(target):
+            if os.readlink(target) != os.path.join(base, item):
+                out.append(item)
+        elif os.path.lexists(target):
+            out.append(item)
+    return out
+
+
+def acct_share_state(folder):
+    base = acct_base()
+    kept = []
+    if os.path.realpath(folder) == os.path.realpath(base):
+        return kept
+    account = os.path.basename(folder.rstrip("/"))
+    for item in ACCT_SESSION_STATE:
+        source = os.path.join(base, item)
+        target = os.path.join(folder, item)
+        if item.endswith(".jsonl"):
+            if not os.path.lexists(source):
+                os.close(os.open(source, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+        else:
+            os.makedirs(source, exist_ok=True)
+        for attempt in range(5):
+            if os.path.islink(target):
+                if os.readlink(target) != source:
+                    os.unlink(target)
+                    os.symlink(source, target)
+                break
+            if not os.path.lexists(target):
+                try:
+                    os.symlink(source, target)
+                    break
+                except FileExistsError:
+                    continue
+            aside = "%s.merge-%d-%d" % (target, os.getpid(), attempt)
+            try:
+                os.rename(target, aside)
+            except FileNotFoundError:
+                continue
+            try:
+                os.symlink(source, target)
+            except FileExistsError:
+                pass
+            acct_merge_tree(aside, source, account, kept)
+    return kept
+
+
+def acct_merge_tree(src, dst, account, kept):
+    if not os.path.lexists(dst):
+        try:
+            os.rename(src, dst)
+        except OSError:
+            shutil.move(src, dst)
+        return
+    src_dir = os.path.isdir(src) and not os.path.islink(src)
+    dst_dir = os.path.isdir(dst) and not os.path.islink(dst)
+    if src_dir and dst_dir:
+        for entry in sorted(os.listdir(src)):
+            acct_merge_tree(os.path.join(src, entry), os.path.join(dst, entry), account, kept)
+        try:
+            os.rmdir(src)
+        except OSError:
+            kept.append(src)
+        return
+    if not src_dir and not dst_dir and not os.path.islink(src) and not os.path.islink(dst) and acct_merge_file(src, dst):
+        os.unlink(src)
+        return
+    root, ext = os.path.splitext(dst)
+    aside = "%s.%s%s" % (root, account, ext)
+    n = 2
+    while os.path.lexists(aside):
+        aside = "%s.%s-%d%s" % (root, account, n, ext)
+        n += 1
+    os.rename(src, aside)
+    kept.append(aside)
+
+
+def acct_merge_file(src, dst):
+    try:
+        if filecmp.cmp(src, dst, shallow=False):
+            return True
+    except OSError:
+        return False
+    name = os.path.basename(dst)
+    if not (name.endswith(".jsonl") or name == "MEMORY.md"):
+        return False
+    with open(src, "rb") as f:
+        old = [line for line in f.read().split(b"\n") if line.strip()]
+    with open(dst, "rb") as f:
+        new = [line for line in f.read().split(b"\n") if line.strip()]
+    if name == "MEMORY.md":
+        have = set(new)
+        lines = new + [line for line in old if line not in have]
+    else:
+        have = set(old)
+        lines = old + [line for line in new if line not in have]
+    if name == "history.jsonl":
+        def stamp(line):
+            try:
+                value = json.loads(line).get("timestamp")
+                return float(value) if isinstance(value, (int, float)) else 0.0
+            except (ValueError, AttributeError):
+                return 0.0
+        lines.sort(key=stamp)
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dst))
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"\n".join(lines) + b"\n")
+        shutil.copymode(dst, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+        raise
+    return True
+
+
+def acct_config_file(folder):
+    if os.path.realpath(folder) == os.path.realpath(acct_base()):
+        return os.path.expanduser("~/.claude.json")
+    return os.path.join(folder, ".claude.json")
+
+
+def acct_copy_project(source, target, cwd):
+    have = ((load_json(acct_config_file(source), {}) or {}).get("projects") or {}).get(cwd)
+    path = acct_config_file(target)
+    data = load_json(path, None)
+    if not isinstance(have, dict) or not isinstance(data, dict):
+        return False
+    entry = data.setdefault("projects", {}).setdefault(cwd, {})
+    changed = False
+    if have.get("hasTrustDialogAccepted") and not entry.get("hasTrustDialogAccepted"):
+        entry["hasTrustDialogAccepted"] = True
+        changed = True
+    servers = have.get("mcpServers")
+    if isinstance(servers, dict) and servers:
+        mine = entry.setdefault("mcpServers", {})
+        for key, value in servers.items():
+            if key not in mine:
+                mine[key] = value
+                changed = True
+    tools = have.get("allowedTools")
+    if isinstance(tools, list) and tools:
+        mine = entry.setdefault("allowedTools", [])
+        for tool in tools:
+            if tool not in mine:
+                mine.append(tool)
+                changed = True
+    if changed:
+        acct_write_json(path, data)
+    return changed
+
+
+def acct_parent_pid(pid):
+    try:
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+        return int(out.strip() or 0)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return 0
+
+
+def acct_find_session():
+    folders = [acct_base()] + [acct_dir(n) for n in acct_names()]
+    pid = os.getppid()
+    seen = set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        for folder in folders:
+            data = load_json(os.path.join(folder, "sessions", "%d.json" % pid), None)
+            if isinstance(data, dict) and isinstance(data.get("sessionId"), str):
+                return pid, data["sessionId"], data.get("cwd") or acct_cwd(), folder
+        pid = acct_parent_pid(pid)
+    return None
+
+
+def acct_moves():
+    return os.path.join(acct_root(), ".moves")
+
+
+def acct_resume_args(rest, session):
+    out = []
+    i = 0
+    while i < len(rest):
+        arg = rest[i]
+        key = arg.split("=", 1)[0]
+        if key in ACCT_KEEP_FLAGS:
+            if "=" in arg or not ACCT_KEEP_FLAGS[key]:
+                out.append(arg)
+            elif i + 1 < len(rest):
+                out += [arg, rest[i + 1]]
+                i += 1
+        i += 1
+    return out + ["--resume", session]
+
+
+def acct_interactive(rest):
+    try:
+        if not (os.isatty(0) and os.isatty(1)):
+            return False
+    except OSError:
+        return False
+    if rest and rest[0] in ACCT_SUBCOMMANDS:
+        return False
+    return not any(arg.split("=", 1)[0] in ACCT_ONE_SHOT for arg in rest)
+
+
+def acct_run(folder, rest):
+    binary = acct_claude_bin()
+    while True:
+        try:
+            tty = termios.tcgetattr(0)
+        except (termios.error, OSError):
+            tty = None
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=folder, CLAUDE_ACCT_RUNNER=str(os.getpid()))
+        proc = subprocess.Popen([binary] + rest, env=env)
+        handlers = {}
+        for sig in (signal.SIGINT, signal.SIGQUIT):
+            handlers[sig] = signal.signal(sig, signal.SIG_IGN)
+        for sig in (signal.SIGTERM, signal.SIGHUP):
+            handlers[sig] = signal.signal(sig, lambda s, f: proc.send_signal(s))
+        try:
+            code = proc.wait()
+        finally:
+            for sig, old in handlers.items():
+                signal.signal(sig, old)
+        code = 128 - code if code < 0 else code
+        path = os.path.join(acct_moves(), "%d.json" % proc.pid)
+        move = load_json(path, None)
+        if not isinstance(move, dict):
+            return code
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        if tty is not None:
+            try:
+                termios.tcsetattr(0, termios.TCSADRAIN, tty)
+            except (termios.error, OSError):
+                pass
+        name = move.get("account") or ""
+        session = move.get("session") or ""
+        if not ACCT_NAME_RE.match(name) or not os.path.isdir(acct_dir(name)) or not session:
+            print("%s: перенос сессии не удался, аккаунта \"%s\" нет" % (ACCT_PROG.split()[0], name), file=sys.stderr)
+            return code
+        folder = acct_dir(name)
+        acct_link_shared(folder)
+        if os.path.isdir(move.get("cwd") or ""):
+            os.chdir(move["cwd"])
+        rest = acct_resume_args(rest, session)
+        print("\nПродолжаю сессию в аккаунте %s (%s)\n" % (name, acct_field(name, "email") or "-"), file=sys.stderr, flush=True)
 
 
 def acct_meta(account):
@@ -2497,8 +2774,44 @@ def acct_cmd_exec(args):
     if not os.path.isdir(folder):
         raise UserError("Аккаунта \"%s\" нет" % name)
     acct_link_shared(folder)
+    if acct_interactive(rest):
+        return acct_run(folder, rest)
     binary = acct_claude_bin()
     os.execve(binary, [binary] + rest, dict(os.environ, CLAUDE_CONFIG_DIR=folder))
+
+
+def acct_cmd_move(args):
+    name = acct_check_name(args[0] if args else "")
+    folder = acct_dir(name)
+    if not os.path.isdir(folder):
+        raise UserError("Аккаунта \"%s\" нет" % name)
+    if not cred_exists(folder):
+        raise UserError("В аккаунте \"%s\" не выполнен вход. Войди командой %s exec %s -- auth login" % (name, ACCT_PROG, name))
+    found = acct_find_session()
+    if not found:
+        raise UserError("Сессия claude не найдена. Запусти команду внутри сессии так: !%s move %s" % (ACCT_PROG, name))
+    pid, session, cwd, current = found
+    if os.path.realpath(current) == os.path.realpath(folder):
+        print("Сессия и так в аккаунте \"%s\"" % name)
+        return 0
+    acct_link_shared(current)
+    acct_link_shared(folder)
+    acct_copy_project(current, folder, cwd)
+    email = acct_field(name, "email") or "-"
+    runner = os.environ.get("CLAUDE_ACCT_RUNNER", "")
+    if runner.isdigit() and acct_parent_pid(pid) == int(runner):
+        os.makedirs(acct_moves(), mode=0o700, exist_ok=True)
+        acct_write_json(os.path.join(acct_moves(), "%d.json" % pid), {"account": name, "session": session, "cwd": cwd})
+        subprocess.Popen(["/bin/sh", "-c", "sleep 2; kill -TERM %d" % pid], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        print("Через пару секунд сессия закроется и откроется в аккаунте %s (%s). Claude Code спросит, что делать с сессией "
+              "другого аккаунта. Выбери Copy to %s and continue и подтверди Continue, тогда переписка продолжится в копии "
+              "под новым аккаунтом" % (name, email, email))
+        return 0
+    print("Эта сессия запущена не через обертку claude, поэтому перезапустить ее сам не могу. "
+          "Выйди из нее и продолжи в аккаунте %s так\n  cd %s && %s exec %s -- --resume %s"
+          % (name, shlex.quote(cwd), ACCT_PROG, name, session))
+    return 0
 
 
 def acct_cmd_shell(args):
@@ -2621,8 +2934,10 @@ def acct_cmd_sync(args):
     if not name:
         raise UserError("Аккаунт не выбран")
     acct_refresh(name)
-    acct_link_shared(acct_dir(name))
+    kept = acct_link_shared(acct_dir(name))
     print("Данные аккаунта \"%s\" и общие ссылки обновлены" % name)
+    for path in kept:
+        print("Не смог слить, оставил рядом %s" % acct_home(path))
     return 0
 
 
@@ -2660,6 +2975,9 @@ def acct_cmd_doctor(args):
         if ok:
             live = status.get("email") or email
             print("OK   %-12s %-34s %s" % (name, live, acct_service(folder)))
+            unshared = acct_unshared(folder)
+            if unshared:
+                print("WARN %s: %s хранятся отдельно от других аккаунтов, общими их сделает команда sync %s" % (name, ", ".join(unshared), name))
             if email != "-" and live != email:
                 print("WARN %s: вход сейчас под %s, а сохранялся для %s. Войди заново или запомни текущий вход командой sync %s" % (name, live, email, name))
         else:
@@ -2679,9 +2997,17 @@ def acct_cmd_doctor(args):
             print("WARN привязка %s -> %s: папки нет" % (acct_home(directory), name))
         else:
             print("OK   %-12s %s" % ("привязка", "%s -> %s" % (acct_home(directory), name)))
-    legacy = acct_live_sessions(acct_base())
-    if legacy:
-        print("WARN без аккаунта запущено сессий Claude %d, они пишут в общую историю, их стоит перезапустить" % legacy)
+    for name in acct_names():
+        for path in glob.glob(os.path.join(acct_dir(name), "sessions", "*.json")):
+            data = load_json(path, {}) or {}
+            pid = data.get("pid") if isinstance(data, dict) else None
+            cwd = data.get("cwd") if isinstance(data, dict) else None
+            if not isinstance(pid, int) or not isinstance(cwd, str) or not pid_alive(pid):
+                continue
+            bound = acct_lookup(cwd)
+            if bound and bound != name and os.path.isdir(acct_dir(bound)):
+                print("WARN в %s идет сессия в аккаунте %s, а папка привязана к %s. Перенеси ее командой !%s move %s внутри сессии"
+                      % (acct_home(cwd), name, bound, ACCT_PROG, bound))
     legacy_dir = os.path.join(acct_base(), "profiles")
     if glob.glob(os.path.join(legacy_dir, "*.json")) or os.path.exists(os.path.join(legacy_dir, ".factory-credentials.bak")):
         print("FAIL в %s остались старые копии входа открытым текстом" % legacy_dir)
@@ -2763,6 +3089,7 @@ ACCT_USAGE = """switchboard acct, аккаунты Claude Code в термина
   use <имя>                    выбрать аккаунт для новых сессий
   current                      аккаунт для этой папки и состояние входа
   exec [имя --] [аргументы]    запустить claude в аккаунте
+  move <имя>                   продолжить текущую сессию в другом аккаунте, внутри сессии через !
   shell <имя>                  открыть оболочку в аккаунте
   save [имя]                   сохранить текущий вход Claude Code как аккаунт
   new [--no-select] <имя>      создать пустой аккаунт, потом войти в нем
@@ -2776,7 +3103,9 @@ ACCT_USAGE = """switchboard acct, аккаунты Claude Code в термина
 
 Аккаунт для новой сессии берется так. Сначала имя из exec <имя> --, потом
 CLAUDE_ACCT_PROFILE, потом самая глубокая привязка к папке, потом выбранный.
-Запущенные сессии остаются в аккаунте, с которым стартовали. Обертка в .zshrc
+Запущенные сессии остаются в аккаунте, с которым стартовали, пока их не перенесет move.
+Переписка, история и память общие для всех аккаунтов, поэтому claude --resume
+находит сессии любого аккаунта. Обертка в .zshrc
 
   claude() { switchboard acct exec -- "$@"; }
 
@@ -2787,6 +3116,7 @@ ACCT_COMMANDS = {
     "use": acct_cmd_use, "switch": acct_cmd_use,
     "current": acct_cmd_current, "whoami": acct_cmd_current,
     "exec": acct_cmd_exec, "run": acct_cmd_exec,
+    "move": acct_cmd_move, "mv": acct_cmd_move,
     "shell": acct_cmd_shell,
     "save": acct_cmd_save,
     "new": acct_cmd_new, "add": acct_cmd_new,
