@@ -4,12 +4,13 @@ import asyncio
 from contextlib import suppress
 import json
 from pathlib import Path
+import re
 import sqlite3
 import stat
 import sys
 import time
 
-from mail_store import LANGUAGES, BridgeError, MailStore
+from mail_store import LANGUAGES, TASK_ACTIONS, BridgeError, MailStore
 from session_routes import address, current_session, deliver, discover
 
 SOCKET = Path(__file__).with_name("bridge.sock")
@@ -20,8 +21,9 @@ MAX_PENDING = 100
 MAX_WAIT = 300
 
 
-MESSAGE_OPS = ("read", "reply", "ack", "status", "retry")
-ROUTED_OPS = ("peers", "post", "language", *MESSAGE_OPS)
+MESSAGE_OPS = ("read", "reply", "ack", "status", "retry", "task")
+ROUTED_OPS = ("peers", "post", "language", "tasks", *MESSAGE_OPS)
+TASK_HEADER = re.compile(r"^\[(?:Задание|Task)\s+\d+[а-яa-z]?(?=\s|[.:·\]—–-])[^\]\n]*\]", re.IGNORECASE)
 
 
 async def read_frame(reader, timeout):
@@ -106,6 +108,12 @@ async def route_request(mail, changed, request, codex):
     message_id = request.get("id")
     if op == "status":
         return mail.status(actor, message_id)
+    if op == "tasks":
+        return {"tasks": mail.tasks(actor)}
+    if op == "task":
+        task = mail.update_task(actor, message_id, request.get("action"), message_text(request), request.get("if_revision"))
+        changed.set()
+        return {"task": task}
     if op == "retry":
         mail.retry_notice(actor, message_id)
         changed.set()
@@ -115,7 +123,7 @@ async def route_request(mail, changed, request, codex):
             mail.set_session_language(actor, request["language"])
         return {"address": actor, "language": mail.session_language(actor)}
     if op == "read":
-        return {"message": mail.read(actor, message_id, time.time())}
+        return mail.read(actor, message_id, time.time())
     if op == "ack":
         mail.acknowledge(actor, message_id)
         return {"acknowledged": message_id}
@@ -142,9 +150,18 @@ async def route_request(mail, changed, request, codex):
         target = peers[0]["address"]
     if actor.split(":", 1)[0] == target.split(":", 1)[0]:
         raise BridgeError("Choose a recipient from the other client")
-    queued = mail.post(actor, target, message_text(request))
+    body = message_text(request)
+    track = request.get("track_task")
+    if track is not None and type(track) is not bool:
+        raise BridgeError("Expected a boolean track_task flag")
+    if track is None:
+        track = bool(TASK_HEADER.match(body.lstrip()))
+    queued = mail.post(actor, target, body, task=track)
     changed.set()
-    return {"queued": queued, "to": target}
+    answer = {"queued": queued, "to": target}
+    if track:
+        answer["task"] = mail.task_status(queued)
+    return answer
 
 
 async def forward_notices(mail, changed, codex, path):
@@ -158,6 +175,7 @@ async def forward_notices(mail, changed, codex, path):
             try:
                 offered = await deliver(
                     codex, path, item,
+                    still_pending=lambda: mail.is_pending(item["id"]),
                     recipient_language=mail.session_language(item["to"]),
                     sender_language=mail.session_language(item["from"]),
                 )
@@ -253,10 +271,14 @@ async def client(args):
             request["as"] = args.actor or current_session()
         if args.command == "post":
             request.update(to=args.to, project=str(args.project.resolve()))
-        if args.command in ("post", "reply"):
+            if args.track_task is not None:
+                request["track_task"] = args.track_task
+        if args.command in ("post", "reply", "task"):
             request["text"] = sys.stdin.read(MAX_MESSAGE + 1)
         if args.command in MESSAGE_OPS:
             request["id"] = args.message_id
+        if args.command == "task":
+            request.update(action=args.action, if_revision=args.if_revision)
         if args.command == "language" and args.language is not None:
             request["language"] = args.language
 
@@ -277,7 +299,7 @@ async def client(args):
                 raise BridgeError("Server did not confirm delivery")
         else:
             print(json.dumps(answer, ensure_ascii=False))
-            if args.command == "read" and answer.get("message") is None:
+            if args.command == "read" and answer.get("message") is None and answer.get("status") != "acknowledged":
                 return 3
         return 0
     finally:
@@ -306,11 +328,19 @@ def main():
     post = commands.add_parser("post", help="Send stdin to a session address or a unique peer in this project")
     post.add_argument("to")
     post.add_argument("--project", type=Path, default=Path.cwd())
+    kind = post.add_mutually_exclusive_group()
+    kind.add_argument("--task", dest="track_task", action="store_true", default=None, help="Track work separately from delivery")
+    kind.add_argument("--info", dest="track_task", action="store_false", help="Send plain mail even with a task heading")
     for operation in ("read", "reply", "ack"):
         message = commands.add_parser(operation)
         message.add_argument("message_id")
-    status = commands.add_parser("status", help="Show delivery status for a sent or received message")
+    status = commands.add_parser("status", help="Show delivery and, when tracked, the current task state")
     status.add_argument("message_id")
+    task = commands.add_parser("task", help="Update a task using a brief note from stdin")
+    task.add_argument("message_id", help="The original task message ID")
+    task.add_argument("action", choices=TASK_ACTIONS)
+    task.add_argument("--if-revision", type=int, help="Apply only to the status revision you checked")
+    commands.add_parser("tasks", help="List task states for the current session")
     retry = commands.add_parser("retry", help="Resume paused notifications for a message")
     retry.add_argument("message_id")
     language = commands.add_parser("language", help="Show or set this session's language")

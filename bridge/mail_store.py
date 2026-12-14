@@ -13,6 +13,15 @@ MAX_NOTICE_ATTEMPTS = 5
 FAILED_NOTICE_RETRY = 30
 UNREAD_NOTICE_RETRY = 15 * 60
 READ_NOTICE_RETRY = 60 * 60
+MAX_TASK_NOTE = 1024
+TASK_ACTIONS = {
+    "start": ("in_progress", "recipient", ("pending", "blocked")),
+    "block": ("blocked", "recipient", ("pending", "in_progress")),
+    "complete": ("completed", "recipient", ("in_progress",)),
+    "decline": ("declined", "recipient", ("pending", "in_progress", "blocked")),
+    "confirm": ("confirmed", "sender", ("completed",)),
+    "reopen": ("pending", "sender", ("completed", "confirmed", "declined")),
+}
 
 
 class BridgeError(Exception):
@@ -67,6 +76,16 @@ class MailStore:
                 session TEXT PRIMARY KEY,
                 language TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS task_events (
+                task_id TEXT NOT NULL REFERENCES messages (id),
+                revision INTEGER NOT NULL,
+                state TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                note TEXT NOT NULL,
+                at TEXT NOT NULL,
+                notice_id TEXT UNIQUE REFERENCES messages (id),
+                PRIMARY KEY (task_id, revision)
+            );
             CREATE INDEX IF NOT EXISTS pending_recipient
                 ON messages (recipient) WHERE acknowledged = 0;
             CREATE INDEX IF NOT EXISTS pending_retry
@@ -98,14 +117,21 @@ class MailStore:
             self.db.close()
         os.close(self.lock)
 
-    @staticmethod
-    def message(row):
+    def message(self, row):
         if row is None:
             return None
         item = {"id": row["id"], "from": row["sender"], "to": row["recipient"],
                 "text": row["body"], "at": row["created_at"]}
         if row["reply_to"]:
             item["reply_to"] = row["reply_to"]
+        event = self.db.execute(
+            "SELECT task_id, revision, state FROM task_events WHERE notice_id = ?", (row["id"],)
+        ).fetchone()
+        if event:
+            item["task_update"] = dict(event)
+        task = self.task_status(event["task_id"] if event else row["reply_to"] or row["id"])
+        if task:
+            item["task"] = task
         return item
 
     def insert(self, sender, recipient, body, reply_to=None):
@@ -122,9 +148,68 @@ class MailStore:
         )
         return message_id
 
-    def post(self, sender, recipient, body):
+    def post(self, sender, recipient, body, *, task=False):
         with self.db:
-            return self.insert(sender, recipient, body)
+            message_id = self.insert(sender, recipient, body)
+            if task:
+                self.db.execute(
+                    """INSERT INTO task_events (task_id, revision, state, actor, note, at)
+                       SELECT id, 1, 'pending', sender, '', created_at FROM messages WHERE id = ?""",
+                    (message_id,),
+                )
+            return message_id
+
+    def task_status(self, task_id):
+        row = self.db.execute(
+            """SELECT task_id, revision, state, actor, note, at, notice_id FROM task_events
+               WHERE task_id = ? ORDER BY revision DESC LIMIT 1""", (task_id,)
+        ).fetchone()
+        return dict(row) if row else None
+
+    def tasks(self, session):
+        return [dict(row) for row in self.db.execute(
+            """SELECT e.task_id, e.revision, e.state, e.actor, e.note, e.at, e.notice_id,
+                      m.sender, m.recipient, substr(m.body, 1, 160) AS title
+               FROM task_events e JOIN messages m ON m.id = e.task_id
+               WHERE (m.sender = ? OR m.recipient = ?)
+                 AND e.revision = (SELECT max(revision) FROM task_events WHERE task_id = e.task_id)
+               ORDER BY e.state IN ('confirmed', 'declined'), e.rowid DESC LIMIT 50""", (session, session)
+        )]
+
+    def update_task(self, actor, task_id, action, note, expected_revision):
+        if not isinstance(action, str) or action not in TASK_ACTIONS:
+            raise BridgeError("Unknown task action")
+        if not note.strip() or len(note.encode("utf-8")) > MAX_TASK_NOTE:
+            raise BridgeError("Task note must contain 1–1024 bytes")
+        if expected_revision is not None and (type(expected_revision) is not int or expected_revision < 1):
+            raise BridgeError("Expected a positive task revision")
+        state, role, allowed_from = TASK_ACTIONS[action]
+        with self.db:
+            message = self.db.execute(
+                "SELECT sender, recipient FROM messages WHERE id = ? AND (sender = ? OR recipient = ?)",
+                (task_id, actor, actor),
+            ).fetchone()
+            task = self.task_status(task_id) if message else None
+            if not task:
+                raise BridgeError("Task not found for this session; use the original task ID")
+            if actor != message[role]:
+                raise BridgeError(f"Only the task {role} can {action}")
+            if task["state"] == state and task["actor"] == actor and task["note"] == note and (
+                expected_revision is None or expected_revision in (task["revision"] - 1, task["revision"])
+            ):
+                return task
+            if expected_revision is not None and expected_revision != task["revision"]:
+                raise BridgeError(f"Task revision is {task['revision']}; check status before retrying")
+            if task["state"] not in allowed_from:
+                raise BridgeError(f"Cannot {action} a task in state {task['state']}")
+            peer = message["recipient" if role == "sender" else "sender"]
+            notice_id = self.insert(actor, peer, note)
+            self.db.execute(
+                """INSERT INTO task_events (task_id, revision, state, actor, note, at, notice_id)
+                   SELECT ?, ?, ?, sender, body, created_at, id FROM messages WHERE id = ?""",
+                (task_id, task["revision"] + 1, state, notice_id),
+            )
+        return self.task_status(task_id)
 
     def head(self, recipient):
         return self.message(self.db.execute(
@@ -135,19 +220,27 @@ class MailStore:
     def read(self, recipient, message_id, now):
         with self.db:
             row = self.db.execute(
-                "SELECT * FROM messages WHERE recipient = ? AND id = ? AND acknowledged = 0", (recipient, message_id)
+                "SELECT * FROM messages WHERE recipient = ? AND id = ?", (recipient, message_id)
             ).fetchone()
-            if row is not None and row["read_at"] is None:
+            if row is None:
+                return {"id": message_id, "status": "not_found", "message": None}
+            if row["acknowledged"]:
+                reply = self.db.execute("SELECT id FROM messages WHERE reply_to = ?", (message_id,)).fetchone()
+                receipt = {"id": message_id, "status": "acknowledged", "message": None}
+                if reply is not None:
+                    receipt["reply_id"] = reply["id"]
+                return receipt
+            if row["read_at"] is None:
                 self.db.execute(
                     "UPDATE messages SET read_at = ?, retry_at = max(retry_at, ?) WHERE id = ?",
                     (utc_timestamp(now), now + READ_NOTICE_RETRY, message_id),
                 )
-        return self.message(row)
+        return {"id": message_id, "status": "available", "message": self.message(row)}
 
     def status(self, session, message_id):
         row = self.db.execute(
             """SELECT id, sender, recipient, created_at, first_notified_at, notified_at, last_attempt_at,
-                      read_at, notice_attempts, retry_attempts, retry_at, acknowledged FROM messages
+                      read_at, notice_attempts, retry_attempts, retry_at, acknowledged, reply_to FROM messages
                WHERE id = ? AND (sender = ? OR recipient = ?)""", (message_id, session, session)
         ).fetchone()
         if row is None:
@@ -162,11 +255,14 @@ class MailStore:
         elif row["notified_at"]:
             state = "notified"
         next_retry = row["retry_at"] if state not in ("acknowledged", "paused") else 0
+        event = self.db.execute("SELECT task_id FROM task_events WHERE notice_id = ?", (message_id,)).fetchone()
+        task_id = event["task_id"] if event else row["reply_to"] or message_id
         return {"id": row["id"], "from": row["sender"], "to": row["recipient"], "status": state,
                 "at": row["created_at"], "first_notified_at": row["first_notified_at"],
                 "notified_at": row["notified_at"], "last_attempt_at": row["last_attempt_at"],
                 "read_at": row["read_at"], "notice_attempts": row["notice_attempts"],
-                "next_retry_at": utc_timestamp(next_retry) if next_retry else None}
+                "next_retry_at": utc_timestamp(next_retry) if next_retry else None,
+                "task": self.task_status(task_id)}
 
     def retry_notice(self, session, message_id):
         if self.status(session, message_id)["status"] != "paused":
@@ -202,6 +298,8 @@ class MailStore:
             ).fetchone()
             if original is None or original["reply_to"] is not None:
                 raise BridgeError("Expected an incoming request for this session")
+            if self.db.execute("SELECT 1 FROM task_events WHERE notice_id = ?", (message_id,)).fetchone():
+                raise BridgeError("Acknowledge this task update with ack; use task actions to change the state")
             previous = self.db.execute("SELECT id FROM messages WHERE reply_to = ?", (message_id,)).fetchone()
             if previous:
                 return previous["id"]
@@ -217,6 +315,11 @@ class MailStore:
                WHERE acknowledged = 0 AND retry_at <= ? AND retry_attempts < ? AND instr(recipient, ':') > 0
                ORDER BY retry_at, rowid LIMIT 20""", (now, MAX_NOTICE_ATTEMPTS)
         )]
+
+    def is_pending(self, message_id):
+        return self.db.execute(
+            "SELECT 1 FROM messages WHERE id = ? AND acknowledged = 0", (message_id,)
+        ).fetchone() is not None
 
     def next_notice_at(self):
         return self.db.execute(

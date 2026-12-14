@@ -1756,6 +1756,12 @@ def bridge_rows(info, where, params, limit):
         fields = ["id", "sender", "recipient", "substr(body, 1, %d) AS body" % BRIDGE_TEXT, "length(body) AS size",
                   "created_at", "reply_to", "acknowledged"]
         fields += [name if name in cols else "NULL AS %s" % name for name in ("notified_at", "read_at", "retry_attempts")]
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_events'").fetchone():
+            fields += [
+                """(SELECT state FROM task_events WHERE task_id = messages.id
+                    ORDER BY revision DESC LIMIT 1) AS task_state""",
+                "(SELECT state FROM task_events WHERE notice_id = messages.id) AS task_update",
+            ]
         sql = "SELECT %s FROM messages WHERE %s ORDER BY created_at DESC LIMIT %d" % (", ".join(fields), where, limit)
         return [dict(r) for r in db.execute(sql, params)]
     except sqlite3.Error as exc:
@@ -1858,7 +1864,8 @@ def bridge_state():
             p["pending"] += 1
         if len(p["messages"]) < BRIDGE_KEEP:
             p["messages"].append({"id": row["id"], "to": to, "at": row["created_at"], "status": status,
-                                  "text": row["body"] or "", "size": row["size"] or 0, "reply": bool(row["reply_to"])})
+                                  "text": row["body"] or "", "size": row["size"] or 0, "reply": bool(row["reply_to"]),
+                                  "task_state": row.get("task_state"), "task_update": row.get("task_update")})
     ordered = sorted(pairs.values(), key=lambda p: p["last"], reverse=True)
     groups = {}
     claude_nodes = {}
@@ -4045,7 +4052,8 @@ $("hint").addEventListener("click", (e) => {
 });
 
 const TABS = {browsers: "Claude in Chrome", accounts: "Аккаунты Claude", bridge: "Мост Claude и Codex"};
-const STATUS = {queued: "ждет уведомления", notified: "уведомление доставлено", read: "прочитано, ответа нет", acknowledged: "обработано", paused: "доставка на паузе"};
+const STATUS = {queued: "ждёт уведомления", notified: "уведомление передано", read: "прочитано", acknowledged: "получение подтверждено", paused: "доставка на паузе"};
+const TASK_STATE = {pending: "ожидает начала", in_progress: "в работе", blocked: "заблокировано", completed: "готово к приёмке", confirmed: "принято", declined: "отклонено"};
 const bboard = $("bboard");
 let bstate = null;
 let bloading = false;
@@ -4239,11 +4247,14 @@ function renderThread() {
     const fromClaude = m.to === "codex";
     let who = fromClaude ? "Claude → Codex" : "Codex → Claude";
     if (m.reply) who += ", ответ";
+    if (m.task_update) who += ", смена статуса";
+    const task = m.task_state || m.task_update;
+    const taskChip = task ? '<span class="chip">' + esc(TASK_STATE[task] || task) + "</span>" : "";
     const peer = many ? '<span>' + esc(names[bsel.id === m.claude ? m.codex : m.claude]) + "</span>" : "";
     const retry = m.status === "paused" ? '<button data-retry="' + esc(m.id) + '">Повторить</button>' : "";
     const more = m.size > m.text.length ? '<div class="more">Показано начало, всего ' + m.size + " " + plural(m.size, "символ", "символа", "символов") + "</div>" : "";
     html += '<div class="msg ' + (fromClaude ? "from-claude" : "from-codex") + '"><div class="mh"><span class="who">' + who + "</span>" + peer +
-      "<span>" + esc(fmtWhen(m.at)) + '</span><span class="chip ' + esc(m.status) + '">' + esc(STATUS[m.status] || m.status) + "</span>" + retry + "</div>" +
+      "<span>" + esc(fmtWhen(m.at)) + '</span><span class="chip ' + esc(m.status) + '">' + esc(STATUS[m.status] || m.status) + "</span>" + taskChip + retry + "</div>" +
       '<div class="mt">' + esc(m.text) + "</div>" + more + "</div>";
   }
   html += "</div>";
