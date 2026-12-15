@@ -1,7 +1,9 @@
 import asyncio
 from contextlib import closing
 import json
+import os
 from pathlib import Path
+import shlex
 import sqlite3
 from tempfile import TemporaryDirectory
 import time
@@ -367,6 +369,30 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
 
         with closing(MailStore(self.database, bridge.MAX_PENDING)) as mail:
             self.assertEqual(mail.status(CODEX, "pending")["status"], "notified")
+
+    def test_skill_is_installed_for_both_clients_with_a_working_command(self):
+        home = self.database.parent / "home"
+        for client in (".codex", ".claude"):
+            (home / client).mkdir(parents=True)
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            os.environ.pop("CODEX_HOME", None)
+            installed = bridge.install_skill(self.socket)
+            self.assertEqual(bridge.install_skill(self.socket), installed)
+        self.assertEqual(installed, [str(home / client / "skills" / bridge.SKILL / "SKILL.md") for client in (".codex", ".claude")])
+        for path in installed:
+            text = Path(path).read_text()
+            self.assertNotIn("{{BRIDGE}}", text)
+            self.assertTrue(text.startswith(f"---\nname: {bridge.SKILL}\n"))
+            command = next(line for line in text.splitlines() if "bridge.py" in line)
+            self.assertEqual(shlex.split(command)[-1], str(self.socket))
+
+    def test_skill_is_not_installed_without_clients(self):
+        home = self.database.parent / "empty"
+        home.mkdir()
+        with patch.dict(os.environ, {"HOME": str(home)}):
+            os.environ.pop("CODEX_HOME", None)
+            with self.assertRaises(BridgeError):
+                bridge.install_skill(self.socket)
 
 
 if __name__ == "__main__":

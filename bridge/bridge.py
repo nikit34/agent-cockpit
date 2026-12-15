@@ -3,8 +3,10 @@ import argparse
 import asyncio
 from contextlib import suppress
 import json
+import os
 from pathlib import Path
 import re
+import shlex
 import sqlite3
 import stat
 import sys
@@ -14,6 +16,7 @@ from mail_store import LANGUAGES, TASK_ACTIONS, BridgeError, MailStore
 from session_routes import address, current_session, deliver, discover
 
 SOCKET = Path(__file__).with_name("bridge.sock")
+SKILL = "claude-codex-bridge"
 PEERS = {"claude": "codex", "codex": "claude"}
 MAX_MESSAGE = 32_768
 MAX_FRAME = 262_144
@@ -307,6 +310,23 @@ async def client(args):
         await writer.wait_closed()
 
 
+def install_skill(path):
+    command = shlex.join([sys.executable, str(Path(__file__).resolve()), "--socket", str(path.absolute())])
+    text = Path(__file__).with_name("SKILL.md").read_text(encoding="utf-8").replace("{{BRIDGE}}", command)
+    homes = [Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex"), Path.home() / ".claude"]
+    installed = []
+    for home in homes:
+        if not home.is_dir():
+            continue
+        target = home / "skills" / SKILL / "SKILL.md"
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(text, encoding="utf-8")
+        installed.append(str(target))
+    if not installed:
+        raise BridgeError("Neither Codex nor Claude is set up for this user")
+    return installed
+
+
 def main():
     parser = argparse.ArgumentParser(description="Local Claude and Codex bridge")
     parser.add_argument("--socket", type=Path, default=SOCKET)
@@ -316,6 +336,7 @@ def main():
     server.add_argument("--db", type=Path, help="SQLite database; defaults to the socket path with a .sqlite3 suffix")
     server.add_argument("--codex", default="codex", help="Codex CLI path or executable name")
     commands.add_parser("ping")
+    commands.add_parser("install-skill", help="Teach every Codex and Claude session to use this bridge")
     send = commands.add_parser("send")
     send.add_argument("role", choices=PEERS)
     send.add_argument("text", nargs="?")
@@ -349,6 +370,9 @@ def main():
     try:
         if args.command == "serve":
             asyncio.run(serve(args.socket, args.db or args.socket.with_suffix(".sqlite3"), args.codex))
+            return 0
+        if args.command == "install-skill":
+            print("\n".join(install_skill(args.socket)))
             return 0
         return asyncio.run(client(args))
     except (BridgeError, EOFError, OSError, TimeoutError, ValueError, sqlite3.Error) as error:
