@@ -321,6 +321,22 @@ class MailStore:
             "SELECT 1 FROM messages WHERE id = ? AND acknowledged = 0", (message_id,)
         ).fetchone() is not None
 
+    def defer_notice(self, message_id, until):
+        with self.db:
+            self.db.execute("UPDATE messages SET retry_at = max(retry_at, ?) WHERE id = ? AND acknowledged = 0",
+                            (until, message_id))
+
+    def is_read(self, message_id):
+        return self.db.execute(
+            "SELECT 1 FROM messages WHERE id = ? AND read_at IS NOT NULL", (message_id,)
+        ).fetchone() is not None
+
+    def has_unnotified(self, recipient):
+        return self.db.execute(
+            """SELECT 1 FROM messages WHERE recipient = ? AND acknowledged = 0 AND read_at IS NULL
+               AND retry_attempts = 0""", (recipient,)
+        ).fetchone() is not None
+
     def next_notice_at(self):
         return self.db.execute(
             """SELECT min(retry_at) FROM messages

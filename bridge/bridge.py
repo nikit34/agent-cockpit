@@ -13,7 +13,8 @@ import sys
 import time
 
 from mail_store import LANGUAGES, TASK_ACTIONS, BridgeError, MailStore
-from session_routes import address, current_session, deliver, discover
+from session_routes import address, claude_sessions, current_session, deliver, discover
+from wake import RECHECK_OPEN, Waker, closed_session, reader_command
 
 SOCKET = Path(__file__).with_name("bridge.sock")
 SKILL = "claude-codex-bridge"
@@ -96,6 +97,20 @@ def message_text(request):
     return text
 
 
+async def recipient_state(target):
+    engine, session = target.split(":", 1)
+    if engine != "claude":
+        return {}
+    if any(peer["address"] == target for peer in await asyncio.to_thread(claude_sessions)):
+        return {"recipient": "open"}
+    closed = await asyncio.to_thread(closed_session, session)
+    if closed is None:
+        return {"recipient": "not_found"}
+    if closed["reason"]:
+        return {"recipient": "waits_until_opened", "reason": closed["reason"]}
+    return {"recipient": "closed"}
+
+
 async def route_request(mail, changed, request, codex):
     op = request["op"]
     if op == "peers":
@@ -104,8 +119,10 @@ async def route_request(mail, changed, request, codex):
         if engine is not None and engine not in PEERS:
             raise BridgeError("Expected Claude or Codex")
         engines = [engine] if engine else list(PEERS)
-        peers = await asyncio.gather(*(asyncio.to_thread(discover, kind, project, codex) for kind in engines))
-        return {"peers": [{k: row[k] for k in ("address", "cwd", "name")} for group in peers for row in group]}
+        closed = request.get("closed") is True
+        peers = await asyncio.gather(*(asyncio.to_thread(discover, kind, project, codex, closed) for kind in engines))
+        fields = ("address", "cwd", "name", *(("last_active",) if closed else ()))
+        return {"peers": [{k: row[k] for k in fields} for group in peers for row in group]}
 
     actor = address(request.get("as"))
     message_id = request.get("id")
@@ -148,6 +165,9 @@ async def route_request(mail, changed, request, codex):
         peers = await asyncio.to_thread(discover, engine, project, codex)
         if name:
             peers = [peer for peer in peers if peer["name"] == name]
+            if not peers:
+                closed = await asyncio.to_thread(discover, engine, project, codex, True)
+                peers = [peer for peer in closed if peer["name"] == name]
         if len(peers) != 1:
             raise BridgeError(f"Found {len(peers)} matching {engine} sessions; use peers to select one")
         target = peers[0]["address"]
@@ -161,16 +181,36 @@ async def route_request(mail, changed, request, codex):
         track = bool(TASK_HEADER.match(body.lstrip()))
     queued = mail.post(actor, target, body, task=track)
     changed.set()
-    answer = {"queued": queued, "to": target}
+    answer = {"queued": queued, "to": target, **await recipient_state(target)}
     if track:
         answer["task"] = mail.task_status(queued)
     return answer
 
 
-async def forward_notices(mail, changed, codex, path):
+async def wait_for_session(mail, waker, item):
+    engine, session = item["to"].split(":", 1)
+    if engine != "claude":
+        return False
+    if waker.accepts(session):
+        peers = await asyncio.to_thread(claude_sessions)
+        if any(peer["address"] == item["to"] for peer in peers):
+            return False
+    if waker.busy(session):
+        delay = 1
+    elif mail.is_read(item["id"]):
+        delay = RECHECK_OPEN
+    else:
+        delay = waker.start(session)
+    mail.defer_notice(item["id"], time.time() + delay)
+    return True
+
+
+async def forward_notices(mail, changed, codex, path, waker=None):
     while True:
         changed.clear()
         for item in mail.pending_notices(time.time()):
+            if waker and await wait_for_session(mail, waker, item):
+                continue
             # Reserve before touching the destination. An interrupted attempt
             # stays pending, while a confirmed offer gets a longer retry window.
             if not mail.reserve_notice(item["id"], time.time()):
@@ -192,7 +232,7 @@ async def forward_notices(mail, changed, codex, path):
             await asyncio.wait_for(changed.wait(), delay)
 
 
-async def serve(path, database, codex):
+async def serve(path, database, codex, claude=None):
     changed = asyncio.Event()
 
     async def handle(reader, writer):
@@ -249,13 +289,15 @@ async def serve(path, database, codex):
     async with server:
         mail = MailStore(database, MAX_PENDING)
         inboxes = {role: Inbox(mail, role) for role in PEERS}
-        worker = asyncio.create_task(forward_notices(mail, changed, codex, path.resolve()))
+        waker = Waker(changed, mail.has_unnotified, reader_command(path.resolve()), claude)
+        worker = asyncio.create_task(forward_notices(mail, changed, codex, path.resolve(), waker))
         try:
             await server.serve_forever()
         finally:
             worker.cancel()
             with suppress(asyncio.CancelledError):
                 await worker
+            await waker.stop()
             mail.close()
 
 
@@ -269,7 +311,7 @@ async def client(args):
         request["wait"] = args.wait
     if args.command in ROUTED_OPS:
         if args.command == "peers":
-            request.update(engine=args.engine, project=str(args.project.resolve()) if args.project else None)
+            request.update(engine=args.engine, project=str(args.project.resolve()) if args.project else None, closed=args.closed)
         else:
             request["as"] = args.actor or current_session()
         if args.command == "post":
@@ -335,6 +377,7 @@ def main():
     server = commands.add_parser("serve")
     server.add_argument("--db", type=Path, help="SQLite database; defaults to the socket path with a .sqlite3 suffix")
     server.add_argument("--codex", default="codex", help="Codex CLI path or executable name")
+    server.add_argument("--claude", help="Claude Code path used to open closed sessions")
     commands.add_parser("ping")
     commands.add_parser("install-skill", help="Teach every Codex and Claude session to use this bridge")
     send = commands.add_parser("send")
@@ -346,6 +389,7 @@ def main():
     peers = commands.add_parser("peers", help="List available session addresses")
     peers.add_argument("--engine", choices=PEERS)
     peers.add_argument("--project", type=Path)
+    peers.add_argument("--closed", action="store_true", help="List recent closed Claude sessions instead of open ones")
     post = commands.add_parser("post", help="Send stdin to a session address or a unique peer in this project")
     post.add_argument("to")
     post.add_argument("--project", type=Path, default=Path.cwd())
@@ -369,7 +413,7 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == "serve":
-            asyncio.run(serve(args.socket, args.db or args.socket.with_suffix(".sqlite3"), args.codex))
+            asyncio.run(serve(args.socket, args.db or args.socket.with_suffix(".sqlite3"), args.codex, args.claude))
             return 0
         if args.command == "install-skill":
             print("\n".join(install_skill(args.socket)))

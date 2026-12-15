@@ -14,6 +14,7 @@ import time
 from uuid import UUID
 
 from mail_store import DEFAULT_LANGUAGE, BridgeError
+from wake import closed_peers
 
 
 def address(value):
@@ -110,9 +111,11 @@ def codex_sessions(codex, project):
         process.stdout.close()
 
 
-def discover(engine, project, codex="codex"):
+def discover(engine, project, codex="codex", closed=False):
     if engine == "codex":
-        return codex_sessions(codex, project)
+        return [] if closed else codex_sessions(codex, project)
+    if closed:
+        return closed_peers(project, {peer["address"] for peer in claude_sessions()})
     return [peer for peer in claude_sessions() if not project or Path(peer["cwd"]).resolve() == project]
 
 
