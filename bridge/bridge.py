@@ -123,17 +123,17 @@ async def find_recipient(actor, request, codex):
         if engine not in PEERS:
             raise
         project = Path(request["project"]).resolve()
-        peers = await asyncio.to_thread(discover, engine, project, codex)
+        peers = [peer for peer in await asyncio.to_thread(discover, engine, project, codex) if peer["address"] != actor]
         if name:
             peers = [peer for peer in peers if peer["name"] == name]
             if not peers:
                 closed = await asyncio.to_thread(discover, engine, project, codex, True)
-                peers = [peer for peer in closed if peer["name"] == name]
+                peers = [peer for peer in closed if peer["name"] == name and peer["address"] != actor]
         if len(peers) != 1:
             raise BridgeError(f"Found {len(peers)} matching {engine} sessions; use peers to select one")
         target = peers[0]["address"]
-    if actor.split(":", 1)[0] == target.split(":", 1)[0]:
-        raise BridgeError("Choose a recipient from the other client")
+    if target == actor:
+        raise BridgeError("This is your own address; choose another session")
     return target
 
 

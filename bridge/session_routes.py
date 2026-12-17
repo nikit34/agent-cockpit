@@ -144,6 +144,7 @@ def notice(socket_path, message, *, recipient_language=DEFAULT_LANGUAGE, sender_
     kind = message.get("kind")
     about = message.get("about") or {}
     queued = not kind and not message.get("reply_to")
+    same_client = message["from"].split(":", 1)[0] == message["to"].split(":", 1)[0]
     finish = None
     if kind == "answer" and task and task["state"] in ("pending", "in_progress", "blocked"):
         finish = f"`{command} task {task['task_id']} complete`"
@@ -154,6 +155,8 @@ def notice(socket_path, message, *, recipient_language=DEFAULT_LANGUAGE, sender_
                    "answer": f"{sender} answered your question {message.get('reply_to')}.",
                    "urgent": f"Urgent local bridge message from {sender}. Take it into account even if you are busy with other work from this session.",
                    }.get(kind, f"Local bridge message from {sender}.")
+        if same_client:
+            opening += f" The sender is another {sender} session, {message['from']}."
         prompt = (f"{opening} Run {read}. "
                   "If status is `acknowledged`, silently skip this duplicate without replying or acting. "
                   "If status is `not_found`, stop and report that the message wasn't found for this session. "
@@ -208,6 +211,8 @@ def notice(socket_path, message, *, recipient_language=DEFAULT_LANGUAGE, sender_
                "answer": f"{sender} ответил на твой вопрос {message.get('reply_to')} через бридж.",
                "urgent": f"Срочное сообщение от {sender} через бридж. Учти его, даже если занят другой работой для этой сессии.",
                }.get(kind, f"Сообщение от {sender} через бридж.")
+    if same_client:
+        opening += f" Отправитель другая сессия {sender}, {message['from']}."
     prompt = (f"{opening} Выполни {read}. "
               "Если статус `acknowledged`, завершай этот ход молча и без повторных действий. "
               "Если статус `not_found`, сообщи, что сообщение отсутствует в очереди этой сессии, и остановись. "
