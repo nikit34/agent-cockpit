@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import fcntl
+from math import inf
 import os
 import sqlite3
 import uuid
@@ -14,6 +15,7 @@ FAILED_NOTICE_RETRY = 30
 UNREAD_NOTICE_RETRY = 15 * 60
 READ_NOTICE_RETRY = 60 * 60
 MAX_TASK_NOTE = 1024
+SHOWN_QUESTIONS = 3
 TASK_ACTIONS = {
     "start": ("in_progress", "recipient", ("pending", "blocked")),
     "block": ("blocked", "recipient", ("pending", "in_progress")),
@@ -101,6 +103,9 @@ class MailStore:
                 ("read_at", "TEXT"),
                 ("notice_attempts", "INTEGER NOT NULL DEFAULT 0"),
                 ("retry_attempts", "INTEGER NOT NULL DEFAULT 0"),
+                ("kind", "TEXT"),
+                ("about", "TEXT"),
+                ("busy_until", "REAL NOT NULL DEFAULT 0"),
             ):
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE messages ADD COLUMN {name} {definition}")
@@ -111,6 +116,8 @@ class MailStore:
                     """UPDATE messages SET retry_attempts = ? WHERE acknowledged = 0 AND notified_at IS NOT NULL
                        AND instr(recipient, ':') > 0 AND created_at <= ?""", (MAX_NOTICE_ATTEMPTS, utc_timestamp(cutoff))
                 )
+            if "kind" not in columns:
+                self.db.execute("UPDATE messages SET kind = 'update' WHERE id IN (SELECT notice_id FROM task_events)")
 
     def close(self):
         if hasattr(self, "db"):
@@ -122,6 +129,8 @@ class MailStore:
             return None
         item = {"id": row["id"], "from": row["sender"], "to": row["recipient"],
                 "text": row["body"], "at": row["created_at"]}
+        if row["kind"]:
+            item["kind"] = row["kind"]
         if row["reply_to"]:
             item["reply_to"] = row["reply_to"]
         event = self.db.execute(
@@ -129,28 +138,114 @@ class MailStore:
         ).fetchone()
         if event:
             item["task_update"] = dict(event)
-        task = self.task_status(event["task_id"] if event else row["reply_to"] or row["id"])
+        question = self.row(row["reply_to"]) if row["kind"] == "answer" else row if row["kind"] == "question" else None
+        if row["kind"] == "answer":
+            item["question"] = {"id": question["id"], "text": question["body"]}
+        about = self.row(question["about"]) if question else None
+        if about:
+            unfinished = not about["acknowledged"] and about["recipient"] == question["sender"]
+            item["about"] = {"id": about["id"], "text": about["body"], "open": unfinished}
+        asked = self.db.execute(
+            """SELECT id, body AS text, (SELECT body FROM messages WHERE reply_to = asked.id) AS answer FROM messages AS asked
+               WHERE about = ? AND kind = 'question' AND (acknowledged = 0 OR answer IS NOT NULL)
+               ORDER BY rowid DESC LIMIT ?""", (row["id"], SHOWN_QUESTIONS)
+        ).fetchall()
+        if asked:
+            item["questions"] = [dict(entry) for entry in reversed(asked)]
+        task = self.task_of(row)
         if task:
             item["task"] = task
         return item
 
-    def insert(self, sender, recipient, body, reply_to=None):
+    def row(self, message_id):
+        return self.db.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+
+    def task_of(self, row):
+        event = self.db.execute("SELECT task_id FROM task_events WHERE notice_id = ?", (row["id"],)).fetchone()
+        if event:
+            return self.task_status(event["task_id"])
+        question = self.row(row["reply_to"]) if row["kind"] == "answer" else row
+        return self.task_status(question["about"] or row["reply_to"] or row["id"])
+
+    def holds(self, row):
+        if row["kind"] or row["reply_to"]:
+            return []
+        earlier = self.db.execute(
+            """SELECT id, body, kind, sender, read_at, busy_until, acknowledged FROM messages AS other
+               WHERE (sender = :recipient AND recipient = :sender AND kind = 'question' AND acknowledged = 0)
+                  OR (sender = :sender AND recipient = :recipient AND id != :id
+                      AND (acknowledged = 0 AND retry_attempts < :limit OR acknowledged = 1 AND 'in_progress' =
+                           (SELECT state FROM task_events WHERE task_id = other.id ORDER BY revision DESC LIMIT 1))
+                      AND (kind IN ('question', 'answer', 'urgent')
+                           OR kind IS NULL AND rowid < (SELECT rowid FROM messages WHERE id = :id)))
+               ORDER BY sender = :sender, kind IS NULL, rowid""",
+            {"sender": row["sender"], "recipient": row["recipient"], "id": row["id"], "limit": MAX_NOTICE_ATTEMPTS},
+        ).fetchall()
+        found = []
+        for other in earlier:
+            if other["sender"] == row["recipient"]:
+                found.append(({"id": other["id"], "reason": "open_question", "text": other["body"]}, inf))
+            elif other["read_at"] is None and not other["acknowledged"]:
+                found.append(({"id": other["id"], "reason": "unread"}, inf))
+            else:
+                found.append(({"id": other["id"], "reason": "unfinished"}, other["busy_until"]))
+        return found
+
+    def waits_for(self, row, now):
+        return next((reason for reason, until in self.holds(row) if until > now), None)
+
+    def due_at(self, row):
+        return max([row["retry_at"], *(until for _, until in self.holds(row))])
+
+    def require_answers(self, session, message_id):
+        question = self.db.execute(
+            "SELECT id FROM messages WHERE sender = ? AND about = ? AND kind = 'question' AND acknowledged = 0",
+            (session, message_id),
+        ).fetchone()
+        if question:
+            raise BridgeError(f"Your question {question['id']} about this message has no answer yet; wait for the answer, "
+                              f"or withdraw the question with ack {question['id']}")
+
+    def insert(self, sender, recipient, body, reply_to=None, kind=None, about=None):
         count = self.db.execute(
             "SELECT count(*) FROM messages WHERE recipient = ? AND acknowledged = 0", (recipient,)
         ).fetchone()[0]
-        if count >= self.max_pending:
+        if count >= self.max_pending and kind != "answer":
             raise BridgeError("Recipient inbox is full")
         message_id = uuid.uuid4().hex
         created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.db.execute(
-            "INSERT INTO messages (id, sender, recipient, body, created_at, reply_to) VALUES (?, ?, ?, ?, ?, ?)",
-            (message_id, sender, recipient, body, created_at, reply_to),
+            """INSERT INTO messages (id, sender, recipient, body, created_at, reply_to, kind, about)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (message_id, sender, recipient, body, created_at, reply_to, kind, about),
         )
         return message_id
 
-    def post(self, sender, recipient, body, *, task=False):
+    def ask(self, sender, body, *, about=None, recipient=None):
         with self.db:
-            message_id = self.insert(sender, recipient, body)
+            if about is not None:
+                original = self.row(about)
+                if original is None or original["recipient"] != sender:
+                    raise BridgeError("Expected an incoming message for this session")
+                if original["read_at"] is None and not original["acknowledged"]:
+                    raise BridgeError("Read this message before asking about it")
+                recipient = original["sender"]
+                if original["kind"] == "answer":
+                    question = self.row(original["reply_to"])
+                    about = question["about"] or question["id"]
+                elif original["kind"] == "update":
+                    about = self.task_of(original)["task_id"]
+                if original["reply_to"] or original["kind"] == "update":
+                    self.db.execute("UPDATE messages SET acknowledged = 1 WHERE id = ?", (original["id"],))
+            previous = self.db.execute(
+                """SELECT id FROM messages WHERE sender = ? AND recipient = ? AND kind = 'question'
+                   AND acknowledged = 0 AND about IS ? AND body = ?""", (sender, recipient, about, body)
+            ).fetchone()
+            return previous["id"] if previous else self.insert(sender, recipient, body, kind="question", about=about)
+
+    def post(self, sender, recipient, body, *, task=False, urgent=False):
+        with self.db:
+            message_id = self.insert(sender, recipient, body, kind="urgent" if urgent else None)
             if task:
                 self.db.execute(
                     """INSERT INTO task_events (task_id, revision, state, actor, note, at)
@@ -202,8 +297,14 @@ class MailStore:
                 raise BridgeError(f"Task revision is {task['revision']}; check status before retrying")
             if task["state"] not in allowed_from:
                 raise BridgeError(f"Cannot {action} a task in state {task['state']}")
+            if action in ("complete", "decline"):
+                self.require_answers(actor, task_id)
+                self.db.execute("UPDATE messages SET acknowledged = 1 WHERE id = ?", (task_id,))
+            if action == "start":
+                busy_until = datetime.now(timezone.utc).timestamp() + READ_NOTICE_RETRY
+                self.db.execute("UPDATE messages SET busy_until = ? WHERE id = ?", (busy_until, task_id))
             peer = message["recipient" if role == "sender" else "sender"]
-            notice_id = self.insert(actor, peer, note)
+            notice_id = self.insert(actor, peer, note, kind="update")
             self.db.execute(
                 """INSERT INTO task_events (task_id, revision, state, actor, note, at, notice_id)
                    SELECT ?, ?, ?, sender, body, created_at, id FROM messages WHERE id = ?""",
@@ -231,17 +332,26 @@ class MailStore:
                     receipt["reply_id"] = reply["id"]
                 return receipt
             if row["read_at"] is None:
+                waits_for = self.waits_for(row, now)
+                if waits_for:
+                    self.db.execute("UPDATE messages SET retry_at = 0, retry_attempts = 0 WHERE id = ?", (message_id,))
+                    return {"id": message_id, "status": "held", "message": None, "waits_for": waits_for}
+                until = now + READ_NOTICE_RETRY
                 self.db.execute(
-                    "UPDATE messages SET read_at = ?, retry_at = max(retry_at, ?) WHERE id = ?",
-                    (utc_timestamp(now), now + READ_NOTICE_RETRY, message_id),
+                    "UPDATE messages SET read_at = ?, retry_at = max(retry_at, ?), busy_until = ? WHERE id = ?",
+                    (utc_timestamp(now), until, until, message_id),
                 )
+                if row["kind"] == "answer":
+                    self.db.execute(
+                        """UPDATE messages SET retry_at = max(retry_at, ?), busy_until = ? WHERE recipient = ?
+                           AND id = (SELECT about FROM messages WHERE id = ?)""",
+                        (until, until, recipient, row["reply_to"]),
+                    )
         return {"id": message_id, "status": "available", "message": self.message(row)}
 
     def status(self, session, message_id):
         row = self.db.execute(
-            """SELECT id, sender, recipient, created_at, first_notified_at, notified_at, last_attempt_at,
-                      read_at, notice_attempts, retry_attempts, retry_at, acknowledged, reply_to FROM messages
-               WHERE id = ? AND (sender = ? OR recipient = ?)""", (message_id, session, session)
+            "SELECT * FROM messages WHERE id = ? AND (sender = ? OR recipient = ?)", (message_id, session, session)
         ).fetchone()
         if row is None:
             raise BridgeError("Message not found for this session")
@@ -255,14 +365,13 @@ class MailStore:
         elif row["notified_at"]:
             state = "notified"
         next_retry = row["retry_at"] if state not in ("acknowledged", "paused") else 0
-        event = self.db.execute("SELECT task_id FROM task_events WHERE notice_id = ?", (message_id,)).fetchone()
-        task_id = event["task_id"] if event else row["reply_to"] or message_id
+        waits_for = None if row["acknowledged"] else self.waits_for(row, datetime.now(timezone.utc).timestamp())
         return {"id": row["id"], "from": row["sender"], "to": row["recipient"], "status": state,
                 "at": row["created_at"], "first_notified_at": row["first_notified_at"],
                 "notified_at": row["notified_at"], "last_attempt_at": row["last_attempt_at"],
                 "read_at": row["read_at"], "notice_attempts": row["notice_attempts"],
                 "next_retry_at": utc_timestamp(next_retry) if next_retry else None,
-                "task": self.task_status(task_id)}
+                "waits_for": waits_for, "task": self.task_of(row)}
 
     def retry_notice(self, session, message_id):
         if self.status(session, message_id)["status"] != "paused":
@@ -283,13 +392,18 @@ class MailStore:
                    ON CONFLICT(session) DO UPDATE SET language = excluded.language""", (session, language)
             )
 
-    def acknowledge(self, recipient, message_id):
+    def acknowledge(self, session, message_id):
         with self.db:
-            result = self.db.execute(
-                "UPDATE messages SET acknowledged = 1 WHERE recipient = ? AND id = ?", (recipient, message_id)
-            )
-            if not result.rowcount:
+            row = self.row(message_id)
+            asked = row is not None and row["kind"] == "question" and row["sender"] == session
+            if row is None or not asked and row["recipient"] != session:
                 raise BridgeError("Message does not belong to this session")
+            if row["acknowledged"]:
+                return
+            if row["kind"] == "question" and not asked:
+                raise BridgeError("The other session is waiting for an answer to this question; send it with reply")
+            self.require_answers(session, message_id)
+            self.db.execute("UPDATE messages SET acknowledged = 1 WHERE id = ?", (message_id,))
 
     def reply(self, recipient, message_id, body):
         with self.db:
@@ -303,23 +417,28 @@ class MailStore:
             previous = self.db.execute("SELECT id FROM messages WHERE reply_to = ?", (message_id,)).fetchone()
             if previous:
                 return previous["id"]
+            question = original["kind"] == "question"
             if original["acknowledged"]:
-                raise BridgeError("Message was already acknowledged")
-            reply_id = self.insert(recipient, original["sender"], body, reply_to=message_id)
+                raise BridgeError("This question was withdrawn" if question else "Message was already acknowledged")
+            self.require_answers(recipient, message_id)
+            reply_id = self.insert(recipient, original["sender"], body, reply_to=message_id,
+                                   kind="answer" if question else None)
             self.db.execute("UPDATE messages SET acknowledged = 1 WHERE id = ?", (message_id,))
             return reply_id
 
-    def pending_notices(self, now):
-        return [self.message(row) for row in self.db.execute(
-            """SELECT * FROM messages
-               WHERE acknowledged = 0 AND retry_at <= ? AND retry_attempts < ? AND instr(recipient, ':') > 0
-               ORDER BY retry_at, rowid LIMIT 20""", (now, MAX_NOTICE_ATTEMPTS)
-        )]
-
-    def is_pending(self, message_id):
+    def waiting_notices(self):
         return self.db.execute(
-            "SELECT 1 FROM messages WHERE id = ? AND acknowledged = 0", (message_id,)
-        ).fetchone() is not None
+            """SELECT * FROM messages WHERE acknowledged = 0 AND retry_attempts < ? AND instr(recipient, ':') > 0
+               ORDER BY kind IS NULL, retry_at, rowid""", (MAX_NOTICE_ATTEMPTS,)
+        ).fetchall()
+
+    def pending_notices(self, now):
+        due = [row for row in self.waiting_notices() if self.due_at(row) <= now]
+        return [self.message(row) for row in due[:20]]
+
+    def is_pending(self, message_id, now):
+        row = self.row(message_id)
+        return row is not None and not row["acknowledged"] and self.waits_for(row, now) is None
 
     def defer_notice(self, message_id, until):
         with self.db:
@@ -332,17 +451,15 @@ class MailStore:
         ).fetchone() is not None
 
     def has_unnotified(self, recipient):
-        return self.db.execute(
-            """SELECT 1 FROM messages WHERE recipient = ? AND acknowledged = 0 AND read_at IS NULL
+        now = datetime.now(timezone.utc).timestamp()
+        return any(self.waits_for(row, now) is None for row in self.db.execute(
+            """SELECT * FROM messages WHERE recipient = ? AND acknowledged = 0 AND read_at IS NULL
                AND retry_attempts = 0""", (recipient,)
-        ).fetchone() is not None
+        ).fetchall())
 
     def next_notice_at(self):
-        return self.db.execute(
-            """SELECT min(retry_at) FROM messages
-               WHERE acknowledged = 0 AND retry_attempts < ? AND instr(recipient, ':') > 0""",
-            (MAX_NOTICE_ATTEMPTS,),
-        ).fetchone()[0]
+        due = min((self.due_at(row) for row in self.waiting_notices()), default=inf)
+        return None if due == inf else due
 
     def reserve_notice(self, message_id, now):
         with self.db:

@@ -20,13 +20,14 @@ SOCKET = Path(__file__).with_name("bridge.sock")
 SKILL = "claude-codex-bridge"
 PEERS = {"claude": "codex", "codex": "claude"}
 MAX_MESSAGE = 32_768
-MAX_FRAME = 262_144
+MAX_FRAME = 1_048_576
 MAX_PENDING = 100
 MAX_WAIT = 300
 
 
 MESSAGE_OPS = ("read", "reply", "ack", "status", "retry", "task")
-ROUTED_OPS = ("peers", "post", "language", "tasks", *MESSAGE_OPS)
+ROUTED_OPS = ("peers", "post", "ask", "language", "tasks", *MESSAGE_OPS)
+MESSAGE_ID = re.compile(r"[0-9a-f]{32}")
 TASK_HEADER = re.compile(r"^\[(?:Задание|Task)\s+\d+[а-яa-z]?(?=\s|[.:·\]—–-])[^\]\n]*\]", re.IGNORECASE)
 
 
@@ -111,6 +112,31 @@ async def recipient_state(target):
     return {"recipient": "closed"}
 
 
+async def find_recipient(actor, request, codex):
+    requested_target = request.get("to")
+    try:
+        target = address(requested_target)
+    except BridgeError:
+        if not isinstance(requested_target, str):
+            raise
+        engine, _, name = requested_target.partition(":")
+        if engine not in PEERS:
+            raise
+        project = Path(request["project"]).resolve()
+        peers = await asyncio.to_thread(discover, engine, project, codex)
+        if name:
+            peers = [peer for peer in peers if peer["name"] == name]
+            if not peers:
+                closed = await asyncio.to_thread(discover, engine, project, codex, True)
+                peers = [peer for peer in closed if peer["name"] == name]
+        if len(peers) != 1:
+            raise BridgeError(f"Found {len(peers)} matching {engine} sessions; use peers to select one")
+        target = peers[0]["address"]
+    if actor.split(":", 1)[0] == target.split(":", 1)[0]:
+        raise BridgeError("Choose a recipient from the other client")
+    return target
+
+
 async def route_request(mail, changed, request, codex):
     op = request["op"]
     if op == "peers":
@@ -146,42 +172,34 @@ async def route_request(mail, changed, request, codex):
         return mail.read(actor, message_id, time.time())
     if op == "ack":
         mail.acknowledge(actor, message_id)
+        changed.set()
         return {"acknowledged": message_id}
     if op == "reply":
         reply_id = mail.reply(actor, message_id, message_text(request))
         changed.set()
         return {"queued_reply": reply_id, "acknowledged": message_id}
+    if op == "ask":
+        body = message_text(request)
+        if isinstance(request.get("to"), str) and MESSAGE_ID.fullmatch(request["to"]):
+            asked = mail.ask(actor, body, about=request["to"])
+        else:
+            asked = mail.ask(actor, body, recipient=await find_recipient(actor, request, codex))
+        changed.set()
+        target = mail.status(actor, asked)["to"]
+        return {"asked": asked, "to": target, **await recipient_state(target)}
 
-    requested_target = request.get("to")
-    try:
-        target = address(requested_target)
-    except BridgeError:
-        if not isinstance(requested_target, str):
-            raise
-        engine, _, name = requested_target.partition(":")
-        if engine not in PEERS:
-            raise
-        project = Path(request["project"]).resolve()
-        peers = await asyncio.to_thread(discover, engine, project, codex)
-        if name:
-            peers = [peer for peer in peers if peer["name"] == name]
-            if not peers:
-                closed = await asyncio.to_thread(discover, engine, project, codex, True)
-                peers = [peer for peer in closed if peer["name"] == name]
-        if len(peers) != 1:
-            raise BridgeError(f"Found {len(peers)} matching {engine} sessions; use peers to select one")
-        target = peers[0]["address"]
-    if actor.split(":", 1)[0] == target.split(":", 1)[0]:
-        raise BridgeError("Choose a recipient from the other client")
+    target = await find_recipient(actor, request, codex)
     body = message_text(request)
     track = request.get("track_task")
     if track is not None and type(track) is not bool:
         raise BridgeError("Expected a boolean track_task flag")
     if track is None:
         track = bool(TASK_HEADER.match(body.lstrip()))
-    queued = mail.post(actor, target, body, task=track)
+    queued = mail.post(actor, target, body, task=track, urgent=request.get("urgent") is True)
     changed.set()
     answer = {"queued": queued, "to": target, **await recipient_state(target)}
+    if waits_for := mail.status(actor, queued)["waits_for"]:
+        answer["waits_for"] = waits_for
     if track:
         answer["task"] = mail.task_status(queued)
     return answer
@@ -209,6 +227,8 @@ async def forward_notices(mail, changed, codex, path, waker=None):
     while True:
         changed.clear()
         for item in mail.pending_notices(time.time()):
+            if not mail.is_pending(item["id"], time.time()):
+                continue
             if waker and await wait_for_session(mail, waker, item):
                 continue
             # Reserve before touching the destination. An interrupted attempt
@@ -218,7 +238,7 @@ async def forward_notices(mail, changed, codex, path, waker=None):
             try:
                 offered = await deliver(
                     codex, path, item,
-                    still_pending=lambda: mail.is_pending(item["id"]),
+                    still_pending=lambda: mail.is_pending(item["id"], time.time()),
                     recipient_language=mail.session_language(item["to"]),
                     sender_language=mail.session_language(item["from"]),
                 )
@@ -314,11 +334,13 @@ async def client(args):
             request.update(engine=args.engine, project=str(args.project.resolve()) if args.project else None, closed=args.closed)
         else:
             request["as"] = args.actor or current_session()
-        if args.command == "post":
+        if args.command in ("post", "ask"):
             request.update(to=args.to, project=str(args.project.resolve()))
+        if args.command == "post":
+            request["urgent"] = args.urgent
             if args.track_task is not None:
                 request["track_task"] = args.track_task
-        if args.command in ("post", "reply", "task"):
+        if args.command in ("post", "ask", "reply", "task"):
             request["text"] = sys.stdin.read(MAX_MESSAGE + 1)
         if args.command in MESSAGE_OPS:
             request["id"] = args.message_id
@@ -344,7 +366,7 @@ async def client(args):
                 raise BridgeError("Server did not confirm delivery")
         else:
             print(json.dumps(answer, ensure_ascii=False))
-            if args.command == "read" and answer.get("message") is None and answer.get("status") != "acknowledged":
+            if args.command == "read" and answer.get("message") is None and answer.get("status") not in ("acknowledged", "held"):
                 return 3
         return 0
     finally:
@@ -396,6 +418,10 @@ def main():
     kind = post.add_mutually_exclusive_group()
     kind.add_argument("--task", dest="track_task", action="store_true", default=None, help="Track work separately from delivery")
     kind.add_argument("--info", dest="track_task", action="store_false", help="Send plain mail even with a task heading")
+    post.add_argument("--urgent", action="store_true", help="Go ahead of queued mail to stop or correct current work")
+    ask = commands.add_parser("ask", help="Send a question from stdin; its answer comes back ahead of other mail")
+    ask.add_argument("to", metavar="MESSAGE_ID|ADDRESS", help="The incoming message to ask about, or a session address")
+    ask.add_argument("--project", type=Path, default=Path.cwd())
     for operation in ("read", "reply", "ack"):
         message = commands.add_parser(operation)
         message.add_argument("message_id")
