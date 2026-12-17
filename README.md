@@ -87,7 +87,7 @@ claude() { switchboard acct exec -- "$@"; }
 
 ## Установка
 
-1. Скачай [Claude-Switchboard.dmg](https://github.com/nikit34/claude-switchboard/releases/latest/download/Claude-Switchboard.dmg), открой его и перетащи Claude Switchboard в папку «Программы»
+1. Скачай [Claude-Switchboard.dmg](https://github.com/nikit34/agent-cockpit/releases/latest/download/Claude-Switchboard.dmg), открой его и перетащи Claude Switchboard в папку «Программы»
 2. Приложение подписано без сертификата Apple, поэтому первый запуск macOS остановит. Открой «Системные настройки», раздел «Конфиденциальность и безопасность», и внизу нажми «Все равно открыть»
 3. Если на Mac нет Python 3.9 или новее, приложение предложит поставить инструменты командной строки Apple, Python входит в них. Подойдет и Python из Homebrew или с python.org
 
@@ -111,7 +111,7 @@ ln -s "/Applications/Claude Switchboard.app/Contents/Resources/switchboard" ~/.l
 <summary><b>Сборка из исходников</b></summary>
 
 ```bash
-git clone https://github.com/nikit34/claude-switchboard.git ~/claude-switchboard
+git clone https://github.com/nikit34/agent-cockpit.git ~/claude-switchboard
 ```
 
 ```bash
