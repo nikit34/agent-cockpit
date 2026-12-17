@@ -265,6 +265,25 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("а не пользователя", russian)
         self.assertIn("not from the user", english)
 
+    async def test_two_claude_sessions_write_to_each_other(self):
+        queued = await self.post(CLAUDE, OTHER, "Список")
+        message = (await self.request("read", OTHER, id=queued))["message"]
+        for language, phrase in (("ru", f"Отправитель другая сессия Claude, {CLAUDE}"),
+                                 ("en", f"another Claude session, {CLAUDE}")):
+            self.assertIn(phrase, session_routes.notice(self.socket, message, recipient_language=language))
+        answer = await self.reply(OTHER, queued, "Принято")
+        self.assertEqual((await self.request("read", CLAUDE, id=answer))["message"]["text"], "Принято")
+        plain = (await self.request("read", CODEX, id=await self.post(CLAUDE, CODEX, "Codex")))["message"]
+        self.assertNotIn("Отправитель другая сессия", session_routes.notice(self.socket, plain))
+        with self.assertRaisesRegex(BridgeError, "your own address"):
+            await self.post(CLAUDE, CLAUDE, "Себе")
+
+    async def test_short_name_never_picks_the_sender_itself(self):
+        sessions = [{"address": CLAUDE, "name": "Я"}, {"address": OTHER, "name": "Другая"}]
+        with patch.object(bridge, "discover", Mock(return_value=sessions)):
+            posted = await self.request("post", CLAUDE, to="claude", text="Привет", project=".")
+        self.assertEqual(posted["to"], OTHER)
+
     async def test_existing_task_updates_never_wait_after_the_upgrade(self):
         task = await self.post(CLAUDE, CODEX, "Проверки", track_task=True)
         goal = await self.post(CODEX, CLAUDE, "Главное")
