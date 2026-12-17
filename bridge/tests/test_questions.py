@@ -238,6 +238,33 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         await self.request("task", CODEX, id=task, action="complete", text="Готово")
         self.assertIn(following, await self.delivered())
 
+    async def test_assignment_inside_a_reply_is_done_before_its_receipt(self):
+        report = await self.post(CODEX, CLAUDE, "План применен")
+        await self.request("read", CLAUDE, id=report)
+        assignment = await self.reply(CLAUDE, report, "Принято. Дальше подготовь шаг TLS")
+        following = await self.post(CLAUDE, CODEX, "Потом план компонентов")
+        self.assertEqual(await self.delivered(), [assignment])
+        message = (await self.request("read", CODEX, id=assignment))["message"]
+        for language, phrases in (("ru", ("в этом же ходе", "подтверждение получения работу не заменяет", "post claude:")),
+                                  ("en", ("in this turn", "does not do the work", "post claude:"))):
+            prompt = session_routes.notice(self.socket, message, recipient_language=language)
+            for phrase in phrases:
+                self.assertIn(phrase, prompt)
+            self.assertNotIn("заверши обмен", prompt)
+            self.assertNotIn("and stop", prompt)
+        self.assertEqual(await self.delivered(), [])
+        await self.request("ack", CODEX, id=assignment)
+        self.assertEqual(await self.delivered(), [following])
+
+    async def test_notices_do_not_present_bridge_limits_as_a_user_ban(self):
+        message = (await self.request("read", CODEX, id=await self.post(CLAUDE, CODEX, "Проверка")))["message"]
+        russian = session_routes.notice(self.socket, message)
+        english = session_routes.notice(self.socket, message, recipient_language="en")
+        self.assertNotIn("не меняй конфигурацию", russian)
+        self.assertNotIn("configuration changes", english)
+        self.assertIn("а не пользователя", russian)
+        self.assertIn("not from the user", english)
+
     async def test_existing_task_updates_never_wait_after_the_upgrade(self):
         task = await self.post(CLAUDE, CODEX, "Проверки", track_task=True)
         goal = await self.post(CODEX, CLAUDE, "Главное")

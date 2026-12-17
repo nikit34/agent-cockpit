@@ -220,8 +220,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(connect.await_count, 2)
             claude_prompt = json.loads(writer.write.call_args.args[0])["message"]["content"]
             for prompt, recipient, expected in (
-                (claude_prompt, CLAUDE, "Передай ответ здесь на русском"),
-                (queue.call_args.args[5], CODEX, "Report the reply here in English"),
+                (claude_prompt, CLAUDE, "Перескажи его здесь на русском"),
+                (queue.call_args.args[5], CODEX, "Report it here in English"),
             ):
                 reply_id, reply_body, message_id = reply_ids[recipient]
                 self.assertIn(expected, prompt)
