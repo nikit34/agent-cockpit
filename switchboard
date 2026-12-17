@@ -1879,14 +1879,20 @@ def bridge_state():
     pairs = {}
     for row in rows:
         sender, recipient = str(row["sender"]).lower(), str(row["recipient"]).lower()
-        if sender.startswith("claude:") and recipient.startswith("codex:"):
-            claude, codex, to = sender, recipient, "codex"
-        elif sender.startswith("codex:") and recipient.startswith("claude:"):
-            claude, codex, to = recipient, sender, "claude"
+        engines = (sender.split(":", 1)[0], recipient.split(":", 1)[0])
+        if engines == ("claude", "codex"):
+            claude, other = sender, recipient
+        elif engines == ("codex", "claude"):
+            claude, other = recipient, sender
+        elif engines == ("claude", "claude") and sender != recipient:
+            claude, other = sorted((sender, recipient))
         else:
             continue
+        to = "codex" if recipient == other else "claude"
+        peer = other.split(":", 1)[0]
+        codex = other if peer == "codex" else "peer|" + other
         key = claude + "|" + codex
-        p = pairs.setdefault(key, {"key": key, "claude": claude, "codex": codex, "count": 0, "last": "",
+        p = pairs.setdefault(key, {"key": key, "claude": claude, "codex": codex, "peer": peer, "count": 0, "last": "",
                                    "pending": 0, "paused": 0, "messages": []})
         status = bridge_status_of(row)
         p["count"] += 1
@@ -1922,9 +1928,16 @@ def bridge_state():
                     "sub": home_short(meta.get("cwd")), "live": bool(meta.get("live"))}
             claude_nodes[p["claude"]] = node
             group["sessions"].append(node)
-        if p["codex"] not in codex_nodes:
+        if p["codex"] not in codex_nodes and p["peer"] == "claude":
+            other = p["codex"].split("|", 1)[1]
+            meta = files.get(other.split(":", 1)[1]) or {}
+            codex_nodes[p["codex"]] = {"id": p["codex"], "engine": "claude",
+                                       "title": clip(meta.get("name") or "Сессия " + bridge_short(other), 70),
+                                       "sub": home_short(meta.get("cwd")), "known": bool(meta), "live": bool(meta.get("live"))}
+        elif p["codex"] not in codex_nodes:
             meta = peers["codex"].get(p["codex"]) or {}
-            codex_nodes[p["codex"]] = {"id": p["codex"], "title": clip(meta.get("name") or "Чат " + bridge_short(p["codex"]), 70),
+            codex_nodes[p["codex"]] = {"id": p["codex"], "engine": "codex",
+                                       "title": clip(meta.get("name") or "Чат " + bridge_short(p["codex"]), 70),
                                        "sub": home_short(meta.get("cwd")), "known": bool(meta)}
         p["state"] = "bad" if p["paused"] else "warn" if p["pending"] else "ok" if claude_nodes[p["claude"]]["live"] else "idle"
     return {
@@ -4195,8 +4208,11 @@ function renderBridge() {
     $("col-claude").innerHTML = s.groups.map((g) =>
       '<div class="tree"><h3>' + esc(g.title) + "</h3>" + (g.email ? '<div class="acct">' + esc(g.email) + "</div>" : "") +
       '<div class="kids">' + g.sessions.map((n) => bnodeHtml(n, "claude")).join("") + "</div></div>").join("");
-    $("col-codex").innerHTML = '<div class="tree terminal"><h3>Чаты Codex</h3>' +
-      '<div class="kids">' + s.codex.map((n) => bnodeHtml(n, "codex")).join("") + "</div></div>";
+    $("col-codex").innerHTML = [["codex", "Чаты Codex"], ["claude", "Сессии Claude"]].map(([engine, title]) => {
+      const nodes = s.codex.filter((n) => (n.engine || "codex") === engine);
+      return nodes.length ? '<div class="tree terminal"><h3>' + title + "</h3>" +
+        '<div class="kids">' + nodes.map((n) => bnodeHtml(n, engine)).join("") + "</div></div>" : "";
+    }).join("");
   }
   if (bsel && !pairsOf(bsel).length) bsel = null;
   applyBSel();
@@ -4273,13 +4289,14 @@ function renderThread() {
   if (bsel.type === "pair") head = "<h3>Переписка</h3><div class=\"sub\">" + esc(names[pairs[0].claude]) + " и " + esc(names[pairs[0].codex]) + "</div>";
   else head = "<h3>" + esc(names[bsel.id]) + "</h3><div class=\"sub\">" + (pairs.length > 1 ? "все переписки этой сессии" : "переписка с " + esc(names[bsel.id === pairs[0].claude ? pairs[0].codex : pairs[0].claude])) + "</div>";
   const many = pairs.length > 1;
-  const msgs = pairs.flatMap((p) => p.messages.map((m) => Object.assign({claude: p.claude, codex: p.codex}, m)))
+  const msgs = pairs.flatMap((p) => p.messages.map((m) => Object.assign({claude: p.claude, codex: p.codex, peer: p.peer}, m)))
     .sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0)).slice(0, 60);
   const cut = pairs.some((p) => p.count > p.messages.length);
   let html = head + '<div class="msgs">';
   for (const m of msgs) {
     const fromClaude = m.to === "codex";
-    let who = fromClaude ? "Claude → Codex" : "Codex → Claude";
+    const other = m.peer === "claude" ? "Claude" : "Codex";
+    let who = fromClaude ? "Claude → " + other : other + " → Claude";
     if (m.kind === "question") who += ", вопрос";
     else if (m.kind === "answer") who += ", ответ на вопрос";
     else if (m.kind === "urgent") who += ", срочное";
