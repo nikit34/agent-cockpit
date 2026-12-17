@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>Claude Switchboard</string>
+    <string>Agent Cockpit</string>
     <key>CFBundleDisplayName</key>
-    <string>Claude Switchboard</string>
+    <string>Agent Cockpit</string>
     <key>CFBundleIdentifier</key>
     <string>io.github.nikit34.claude-switchboard</string>
     <key>CFBundleExecutable</key>
-    <string>ClaudeSwitchboard</string>
+    <string>AgentCockpit</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>

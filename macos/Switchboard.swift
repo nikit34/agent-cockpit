@@ -85,7 +85,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             backing: .buffered,
             defer: false
         )
-        window.title = "Claude Switchboard"
+        window.title = "Agent Cockpit"
         window.minSize = NSSize(width: 720, height: 480)
         window.contentView = webView
         window.delegate = self
@@ -124,8 +124,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         let appMenu = NSMenu()
         appMenu.addItem(withTitle: "Обновить", action: #selector(reload), keyEquivalent: "r")
         appMenu.addItem(.separator())
-        appMenu.addItem(withTitle: "Скрыть Claude Switchboard", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
-        appMenu.addItem(withTitle: "Завершить Claude Switchboard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenu.addItem(withTitle: "Скрыть Agent Cockpit", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "Завершить Agent Cockpit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = appMenu
         let editItem = NSMenuItem()
         main.addItem(editItem)
@@ -187,7 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         loginItem = NSMenuItem(title: "Запускать при входе в систему", action: #selector(toggleLogin), keyEquivalent: "")
         loginItem.target = self
         menu.addItem(loginItem)
-        let quit = NSMenuItem(title: "Завершить Claude Switchboard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let quit = NSMenuItem(title: "Завершить Agent Cockpit", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         menu.addItem(quit)
         statusItem.menu = menu
         show("Запускаю", detail: "", symbol: "link")
@@ -274,7 +274,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func call(_ path: String, post: Bool, body: [String: Any] = [:], done: @escaping ([String: Any]?, String?) -> Void) {
         guard let base = serverURL, let url = URL(string: path, relativeTo: base) else {
-            done(nil, "Claude Switchboard еще запускается")
+            done(nil, "Agent Cockpit еще запускается")
             return
         }
         var request = URLRequest(url: url)
@@ -309,7 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             self.checking = false
             if self.restarting { return }
             guard let health = health, error == nil else {
-                self.show("Claude Switchboard не отвечает", detail: error ?? "", symbol: "exclamationmark.circle")
+                self.show("Agent Cockpit не отвечает", detail: error ?? "", symbol: "exclamationmark.circle")
                 return
             }
             self.applyHealth(health)
@@ -447,7 +447,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
     func askForPython() {
         let alert = NSAlert()
         alert.messageText = "Нужен Python 3.9 или новее"
-        alert.informativeText = "Claude Switchboard работает на Python, а на этом Mac его нет. Проще всего поставить инструменты командной строки Apple, это займет несколько минут. Потом открой Claude Switchboard снова"
+        alert.informativeText = "Agent Cockpit работает на Python, а на этом Mac его нет. Проще всего поставить инструменты командной строки Apple, это займет несколько минут. Потом открой Agent Cockpit снова"
         alert.addButton(withTitle: "Поставить")
         alert.addButton(withTitle: "Закрыть")
         NSApp.activate(ignoringOtherApps: true)
@@ -530,7 +530,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
 
     func fatal(_ message: String) {
         let alert = NSAlert()
-        alert.messageText = "Claude Switchboard не запустился"
+        alert.messageText = "Agent Cockpit не запустился"
         alert.informativeText = message
         alert.alertStyle = .critical
         alert.addButton(withTitle: "Закрыть")

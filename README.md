@@ -2,7 +2,7 @@
   <img src="docs/icon.png" width="96" height="96" alt="">
 </p>
 
-<h1 align="center">Claude Switchboard</h1>
+<h1 align="center">Agent Cockpit</h1>
 
 <p align="center">
   Пульт для сессий Claude на Mac. Видно, какая сессия в каком браузере Chrome работает, в каком аккаунте запускается claude в терминале и о чем сессии Claude переписываются с чатами Codex
@@ -87,14 +87,14 @@ claude() { switchboard acct exec -- "$@"; }
 
 ## Установка
 
-1. Скачай [Claude-Switchboard.dmg](https://github.com/nikit34/agent-cockpit/releases/latest/download/Claude-Switchboard.dmg), открой его и перетащи Claude Switchboard в папку «Программы»
+1. Скачай [Agent-Cockpit.dmg](https://github.com/nikit34/agent-cockpit/releases/latest/download/Agent-Cockpit.dmg), открой его и перетащи Agent Cockpit в папку «Программы»
 2. Приложение подписано без сертификата Apple, поэтому первый запуск macOS остановит. Открой «Системные настройки», раздел «Конфиденциальность и безопасность», и внизу нажми «Все равно открыть»
 3. Если на Mac нет Python 3.9 или новее, приложение предложит поставить инструменты командной строки Apple, Python входит в них. Подойдет и Python из Homebrew или с python.org
 
 Образ один для Mac на Apple Silicon и Intel, нужна macOS 13 или новее. Вместо второго шага можно снять карантин командой
 
 ```bash
-xattr -dr com.apple.quarantine "/Applications/Claude Switchboard.app"
+xattr -dr com.apple.quarantine "/Applications/Agent Cockpit.app"
 ```
 
 Настраивать ничего не нужно. Приложение само находит профили Chrome, Chromium, Brave, Edge, Arc и Vivaldi и профили Claude, то есть приложение Claude, `~/.claude.json`, папки `~/.claude/accounts/*`, папки `~/.claude*` и `~/.config/claude*` с `.claude.json` и папки из `CLAUDE_CONFIG_DIR` в файлах оболочки и у запущенных `claude`. Список собирается заново при каждом открытии окна и по кнопке «Обновить». Профили без расширения тоже видны, по клику окно откроет страницу расширения в нужном профиле
@@ -104,7 +104,7 @@ xattr -dr com.apple.quarantine "/Applications/Claude Switchboard.app"
 Команда для терминала лежит внутри приложения
 
 ```bash
-ln -s "/Applications/Claude Switchboard.app/Contents/Resources/switchboard" ~/.local/bin/switchboard
+ln -s "/Applications/Agent Cockpit.app/Contents/Resources/switchboard" ~/.local/bin/switchboard
 ```
 
 <details>
@@ -118,7 +118,7 @@ git clone https://github.com/nikit34/agent-cockpit.git ~/agent-cockpit
 ~/agent-cockpit/macos/build.sh --install
 ```
 
-Приложение собирается Swift из Xcode или Command Line Tools и ложится в `~/Applications`, его находит Spotlight. Скрипт `switchboard` копируется внутрь приложения, поэтому после обновления репозитория приложение надо пересобрать той же командой. `build.sh --dmg` собирает образ для обеих архитектур в `dist/Claude-Switchboard.dmg`
+Приложение собирается Swift из Xcode или Command Line Tools и ложится в `~/Applications`, его находит Spotlight. Скрипт `switchboard` копируется внутрь приложения, поэтому после обновления репозитория приложение надо пересобрать той же командой. `build.sh --dmg` собирает образ для обеих архитектур в `dist/Agent-Cockpit.dmg`
 
 </details>
 
@@ -128,7 +128,7 @@ git clone https://github.com/nikit34/agent-cockpit.git ~/agent-cockpit
 
 Значок в строке меню показывает состояние моста. Цепочка значит, что мост работает, пузырь с восклицательным знаком значит, что часть сообщений на паузе, круг с восклицательным знаком значит, что мост не отвечает
 
-В меню значка есть все вкладки окна, подменю «Аккаунт в терминале» для смены основного аккаунта без окна, перезапуск моста, журнал его ошибок и запуск при входе в систему. Закрытое окно оставляет приложение в строке меню, выход через «Завершить Claude Switchboard» или Cmd+Q. Если строка меню переполнена, macOS прячет крайние левые значки за вырез камеры, тогда значок можно перетащить правее с зажатой Cmd
+В меню значка есть все вкладки окна, подменю «Аккаунт в терминале» для смены основного аккаунта без окна, перезапуск моста, журнал его ошибок и запуск при входе в систему. Закрытое окно оставляет приложение в строке меню, выход через «Завершить Agent Cockpit» или Cmd+Q. Если строка меню переполнена, macOS прячет крайние левые значки за вырез камеры, тогда значок можно перетащить правее с зажатой Cmd
 
 Без приложения `switchboard ui` поднимает ту же страницу на `http://127.0.0.1:8765`. Порт меняет `--port`, а `--no-open` запускает сервер без браузера. Сервер слушает только 127.0.0.1 и отклоняет запросы с чужим Host или Origin и без заголовка `X-Switchboard`, поэтому сторонний сайт не сможет ничего поменять через браузер
 
