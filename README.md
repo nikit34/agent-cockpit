@@ -111,11 +111,11 @@ ln -s "/Applications/Claude Switchboard.app/Contents/Resources/switchboard" ~/.l
 <summary><b>Сборка из исходников</b></summary>
 
 ```bash
-git clone https://github.com/nikit34/agent-cockpit.git ~/claude-switchboard
+git clone https://github.com/nikit34/agent-cockpit.git ~/agent-cockpit
 ```
 
 ```bash
-~/claude-switchboard/macos/build.sh --install
+~/agent-cockpit/macos/build.sh --install
 ```
 
 Приложение собирается Swift из Xcode или Command Line Tools и ложится в `~/Applications`, его находит Spotlight. Скрипт `switchboard` копируется внутрь приложения, поэтому после обновления репозитория приложение надо пересобрать той же командой. `build.sh --dmg` собирает образ для обеих архитектур в `dist/Claude-Switchboard.dmg`
@@ -233,7 +233,7 @@ git clone https://github.com/nikit34/agent-cockpit.git ~/claude-switchboard
     <key>ProgramArguments</key>
     <array>
         <string>/opt/homebrew/bin/python3</string>
-        <string>/Users/you/claude-switchboard/bridge/bridge.py</string>
+        <string>/Users/you/agent-cockpit/bridge/bridge.py</string>
         <string>--socket</string>
         <string>/Users/you/.local/state/claude-switchboard/bridge.sock</string>
         <string>serve</string>
@@ -264,17 +264,17 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/local.claude-switchboard
 Сами сессии пользуются `bridge/bridge.py`. Если служба запущена с `--socket`, тот же `--socket` ставится перед командой
 
 ```bash
-python3 ~/claude-switchboard/bridge/bridge.py peers --project .
+python3 ~/agent-cockpit/bridge/bridge.py peers --project .
 ```
 
 ```bash
-printf '%s\n' 'Подтверди, пожалуйста, что сообщение дошло' | python3 ~/claude-switchboard/bridge/bridge.py post codex --project .
+printf '%s\n' 'Подтверди, пожалуйста, что сообщение дошло' | python3 ~/agent-cockpit/bridge/bridge.py post codex --project .
 ```
 
 Чтобы сессии пользовались мостом по обычной просьбе вроде «передай это в сессию Claude», один раз поставь скилл `claude-codex-bridge`. Команда запишет его в `~/.codex/skills` и `~/.claude/skills` с путями твоего моста. Уже открытые сессии подхватят его без перезапуска
 
 ```bash
-python3 ~/claude-switchboard/bridge/bridge.py --socket ~/.local/state/claude-switchboard/bridge.sock install-skill
+python3 ~/agent-cockpit/bridge/bridge.py --socket ~/.local/state/claude-switchboard/bridge.sock install-skill
 ```
 
 Без скилла Codex может написать прямо в сокет Claude. Тогда Claude не видит отправителя и не может ответить
@@ -358,7 +358,7 @@ python3 ~/claude-switchboard/bridge/bridge.py --socket ~/.local/state/claude-swi
 ## Тесты
 
 ```bash
-cd ~/claude-switchboard/bridge && python3 -m unittest discover -s tests
+cd ~/agent-cockpit/bridge && python3 -m unittest discover -s tests
 ```
 
 Проверено на macOS с Chrome, удаленный скан на macOS и Windows по ssh, мост с Codex из приложения ChatGPT. Пути для Linux в коде есть, но не проверялись. Скриншоты сняты на выдуманных данных
