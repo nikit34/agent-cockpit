@@ -106,7 +106,10 @@ def user_words(path, now=None):
             context = claude_text((current.get("message") or {}).get("content")).strip()
             if context:
                 break
-        current = chain.get(current.get("parentUuid"))
+        parent = current.get("parentUuid")
+        if parent is None and current.get("subtype") == "compact_boundary":
+            parent = current.get("logicalParentUuid")
+        current = chain.get(parent)
     if words is None:
         raise BridgeError("No message typed by the user was found in the recent journal of this session")
     return checked_words(text, words.get("timestamp"), words["uuid"], context, now,

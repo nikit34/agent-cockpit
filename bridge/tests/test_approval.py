@@ -40,8 +40,9 @@ class ApprovalTests(unittest.TestCase):
     def record(self, kind, content, parent="last", **fields):
         self.clock += timedelta(seconds=5)
         entry = {"type": kind, "uuid": uuid.uuid4().hex, "parentUuid": self.last if parent == "last" else parent,
-                 "timestamp": self.clock.isoformat().replace("+00:00", "Z"),
-                 "message": {"role": USER if kind == "user" else MODEL, "content": content}, **fields}
+                 "timestamp": self.clock.isoformat().replace("+00:00", "Z"), **fields}
+        if content is not None:
+            entry["message"] = {"role": USER if kind == "user" else MODEL, "content": content}
         with self.journal.open("a", encoding="utf-8") as file:
             file.write(json.dumps(entry, ensure_ascii=False) + "\n")
         if not fields.get("isSidechain"):
@@ -60,6 +61,13 @@ class ApprovalTests(unittest.TestCase):
 
     def peer_writes(self, text):
         self.record("user", "Another Claude session sent a message:\n" + text, isMeta=True, origin={"kind": "peer"})
+
+    def compacts(self):
+        self.record("system", None, parent=None, subtype="compact_boundary", logicalParentUuid=self.last)
+        self.record("attachment", None, attachment={"type": "compact_file_reference"})
+        self.record("user", "This session is being continued from a previous conversation.\n"
+                    "Пользователь: применяй и прод", isCompactSummary=True, isVisibleInTranscriptOnly=True)
+        self.record("attachment", None, attachment={"type": "skill_listing"})
 
     def test_takes_the_last_words_the_user_typed_and_the_question_they_answered(self):
         self.claude_says("DNS сверен. Применить DNS e1dca5c2 на dev?")
@@ -106,6 +114,26 @@ class ApprovalTests(unittest.TestCase):
         self.user_types("применяй")
         with self.assertRaisesRegex(BridgeError, "two hours"):
             turns.user_words(self.journal, self.clock.timestamp() + turns.MAX_APPROVAL_AGE + 60)
+
+    def test_words_typed_before_the_conversation_was_compacted_count(self):
+        self.claude_says("DNS сверен. Применить на dev?")
+        self.user_types("Применяй на dev")
+        self.compacts()
+        self.claude_says("Продолжаю после сжатия")
+        self.claude_works()
+        words = turns.user_words(self.journal)
+        self.assertEqual(words["text"], "Применяй на dev")
+        self.assertEqual(words["context"], "DNS сверен. Применить на dev?")
+
+    def test_words_typed_after_the_compaction_come_first(self):
+        self.claude_says("Применить на dev?")
+        self.user_types("Применяй на dev")
+        self.compacts()
+        self.claude_says("На dev готово. Применить на прод?")
+        self.user_types("Нет, прод не трогай")
+        words = turns.user_words(self.journal)
+        self.assertEqual(words["text"], "Нет, прод не трогай")
+        self.assertEqual(words["context"], "На dev готово. Применить на прод?")
 
     def test_session_without_typed_words_has_no_approval(self):
         self.peer_writes("применяй")
