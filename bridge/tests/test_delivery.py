@@ -46,7 +46,7 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(original["task"]["state"], "pending")
             prompt = session_routes.notice(self.socket, original)
             self.assertIn(f"task {task_id} start", prompt)
-            self.assertNotIn(body, prompt)
+            self.assertIn(body, prompt)
             reply = await self.request(mail, "reply", CODEX, id=task_id, text="Принял.")
             await self.request(mail, "ack", CLAUDE, id=reply["queued_reply"])
             status = await self.request(mail, "status", CLAUDE, id=task_id)
@@ -65,8 +65,8 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(incoming["status"], "available")
                 for language in ("ru", "en"):
                     prompt = session_routes.notice(self.socket, incoming["message"], recipient_language=language)
-                    self.assertIn("`acknowledged`", prompt)
-                    self.assertIn("`not_found`", prompt)
+                    self.assertIn("Проверка", prompt)
+                    self.assertIn("второй раз его не выполняй" if language == "ru" else "do not act on it a second time", prompt)
 
                 reply = await self.request(mail, "reply", recipient, id=message_id, text="Получено")
                 self.assertEqual(await self.request(mail, "read", recipient, id=message_id),
@@ -182,19 +182,22 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             await self.notify(mail)
             argv = queue.call_args.args
             self.assertEqual(argv[:5], ("codex", "queue", "--thread", CODEX.split(":")[1], "--message"))
-            self.assertIn("Local bridge message", argv[5])
-            self.assertIn("Answer in Russian", argv[5])
-            self.assertIn(f"read {to_codex}", argv[5])
-            self.assertIn("Replace `read` with `reply`", argv[5])
+            self.assertIn(f"Bridge message from session Claude {CLAUDE}", argv[5])
+            self.assertIn("answer the sender in Russian", argv[5])
+            self.assertIn(f"Message ID {to_codex}", argv[5])
+            self.assertIn(f"reply {to_codex}`", argv[5])
+            self.assertIn(body, argv[5])
+            self.assertNotIn(" read ", argv[5])
             self.assertEqual(argv[5].count(f"'{self.socket}'"), 1)
 
             connect.assert_awaited_once_with(peers[0]["socket"])
             frame = json.loads(writer.write.call_args.args[0])
             self.assertEqual(frame["session_id"], CLAUDE.split(":")[1])
             self.assertIn("Сообщение", frame["message"]["content"])
-            self.assertIn("ответ на английском языке", frame["message"]["content"])
-            self.assertIn(f"read {to_claude}", frame["message"]["content"])
-            self.assertIn("Замени `read` на `reply`", frame["message"]["content"])
+            self.assertIn("на английском языке через", frame["message"]["content"])
+            self.assertIn(f"ID сообщения {to_claude}", frame["message"]["content"])
+            self.assertIn(f"reply {to_claude}`", frame["message"]["content"])
+            self.assertIn(body, frame["message"]["content"])
 
             reply_ids = {}
             for message_id, sender, recipient, reply_body in (
@@ -225,8 +228,9 @@ class DeliveryTests(unittest.IsolatedAsyncioTestCase):
             ):
                 reply_id, reply_body, message_id = reply_ids[recipient]
                 self.assertIn(expected, prompt)
-                self.assertIn(f"read {reply_id}", prompt)
-                self.assertIn("`ack`", prompt)
+                self.assertIn(reply_id, prompt)
+                self.assertIn(reply_body, prompt)
+                self.assertNotIn("`ack`", prompt)
                 message = (await self.request(mail, "read", recipient, id=reply_id))["message"]
                 self.assertEqual((message["text"], message["reply_to"]), (reply_body, message_id))
                 await self.request(mail, "ack", recipient, id=reply_id)

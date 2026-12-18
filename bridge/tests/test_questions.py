@@ -122,8 +122,8 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         following = await self.post(CLAUDE, CODEX, "Следующее")
         self.assertEqual(await self.delivered(), [answer])
         prompt = session_routes.notice(self.socket, (await self.request("read", CODEX, id=answer))["message"])
-        self.assertIn("когда применишь ответ", prompt)
-        self.assertNotIn("`about`", prompt)
+        self.assertIn("Продолжи работу, ради которой спрашивал", prompt)
+        self.assertNotIn("исходное поручение", prompt)
 
         follow_up = await self.ask(CODEX, answer, "Проверка какая?")
         self.assertEqual((await self.request("status", CODEX, id=answer))["status"], "acknowledged")
@@ -245,8 +245,8 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
         following = await self.post(CLAUDE, CODEX, "Потом план компонентов")
         self.assertEqual(await self.delivered(), [assignment])
         message = (await self.request("read", CODEX, id=assignment))["message"]
-        for language, phrases in (("ru", ("в этом же ходе", "подтверждение получения работу не заменяет", "post claude:")),
-                                  ("en", ("in this turn", "does not do the work", "post claude:"))):
+        for language, phrases in (("ru", ("в этом же ходе", "просто закончи ход", "post claude:", "Дальше подготовь шаг TLS")),
+                                  ("en", ("in this turn", "just end your turn", "post claude:", "Дальше подготовь шаг TLS"))):
             prompt = session_routes.notice(self.socket, message, recipient_language=language)
             for phrase in phrases:
                 self.assertIn(phrase, prompt)
@@ -268,13 +268,13 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
     async def test_two_claude_sessions_write_to_each_other(self):
         queued = await self.post(CLAUDE, OTHER, "Список")
         message = (await self.request("read", OTHER, id=queued))["message"]
-        for language, phrase in (("ru", f"Отправитель другая сессия Claude, {CLAUDE}"),
-                                 ("en", f"another Claude session, {CLAUDE}")):
+        for language, phrase in (("ru", f"от сессии Claude {CLAUDE}"),
+                                 ("en", f"from session Claude {CLAUDE}")):
             self.assertIn(phrase, session_routes.notice(self.socket, message, recipient_language=language))
         answer = await self.reply(OTHER, queued, "Принято")
         self.assertEqual((await self.request("read", CLAUDE, id=answer))["message"]["text"], "Принято")
         plain = (await self.request("read", CODEX, id=await self.post(CLAUDE, CODEX, "Codex")))["message"]
-        self.assertNotIn("Отправитель другая сессия", session_routes.notice(self.socket, plain))
+        self.assertIn(f"от сессии Claude {CLAUDE}", session_routes.notice(self.socket, plain))
         with self.assertRaisesRegex(BridgeError, "your own address"):
             await self.post(CLAUDE, CLAUDE, "Себе")
 

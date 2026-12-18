@@ -12,8 +12,9 @@ import stat
 import sys
 import time
 
-from mail_store import LANGUAGES, TASK_ACTIONS, BridgeError, MailStore
-from session_routes import address, claude_sessions, current_session, deliver, discover
+from mail_store import LANGUAGES, READ_NOTICE_RETRY, TASK_ACTIONS, BridgeError, MailStore
+from session_routes import address, claude_sessions, current_session, deliver, discover, report
+from turns import Turns
 from wake import RECHECK_OPEN, Waker, closed_session, reader_command
 
 SOCKET = Path(__file__).with_name("bridge.sock")
@@ -23,6 +24,9 @@ MAX_MESSAGE = 32_768
 MAX_FRAME = 1_048_576
 MAX_PENDING = 100
 MAX_WAIT = 300
+FOLLOW_EVERY = 2
+BUSY_RECHECK = 300
+THROTTLE = 60
 
 
 MESSAGE_OPS = ("read", "reply", "ack", "status", "retry", "task")
@@ -252,6 +256,62 @@ async def forward_notices(mail, changed, codex, path, waker=None):
             await asyncio.wait_for(changed.wait(), delay)
 
 
+def finish_turn(mail, recipient, message_id, ended):
+    row = mail.row(message_id)
+    if row is None or row["acknowledged"] or row["recipient"] != recipient:
+        return False
+    if row["kind"] == "answer":
+        about = mail.message(row).get("about") or {}
+        mail.close_turn(recipient, message_id, None)
+        if about.get("open"):
+            finish_turn(mail, recipient, about["id"], ended)
+        return True
+    text = report(ended["text"], ended["interjected"], recipient, mail.session_language(row["sender"]))
+    mail.close_turn(recipient, message_id, text)
+    return True
+
+
+def apply_turns(mail, followers, followed, now, throttle):
+    moved = False
+    for recipient, ids in followed.items():
+        follower = followers.get(recipient)
+        if follower is None:
+            continue
+        for message_id in ids:
+            if message_id in follower.seen and mail.taken(recipient, message_id, now):
+                moved = True
+            ended = follower.ended.pop(message_id, None)
+            if ended is not None:
+                follower.seen.discard(message_id)
+                follower.queued.discard(message_id)
+                moved = finish_turn(mail, recipient, message_id, ended) or moved
+            elif throttle.get(message_id, 0) > now:
+                continue
+            elif message_id in follower.seen and follower.busy(now):
+                mail.keep_busy(message_id, now + READ_NOTICE_RETRY)
+                throttle[message_id] = now + THROTTLE
+            elif message_id not in follower.seen and (message_id in follower.queued or follower.busy(now)):
+                mail.defer_notice(message_id, now + BUSY_RECHECK)
+                throttle[message_id] = now + THROTTLE
+    open_ids = set().union(*followed.values()) if followed else set()
+    for message_id in set(throttle) - open_ids:
+        del throttle[message_id]
+    return moved
+
+
+async def follow_turns(mail, changed, turns, every=FOLLOW_EVERY):
+    throttle = {}
+    while True:
+        try:
+            followed = mail.followed()
+            followers = await asyncio.to_thread(turns.poll, followed) if followed else turns.poll({})
+            if apply_turns(mail, followers, followed, time.time(), throttle):
+                changed.set()
+        except (BridgeError, OSError, ValueError, sqlite3.Error) as error:
+            print(f"bridge: could not follow session turns ({error or type(error).__name__})", file=sys.stderr, flush=True)
+        await asyncio.sleep(every)
+
+
 async def serve(path, database, codex, claude=None):
     changed = asyncio.Event()
 
@@ -311,12 +371,14 @@ async def serve(path, database, codex, claude=None):
         inboxes = {role: Inbox(mail, role) for role in PEERS}
         waker = Waker(changed, mail.has_unnotified, reader_command(path.resolve()), claude)
         worker = asyncio.create_task(forward_notices(mail, changed, codex, path.resolve(), waker))
+        follower = asyncio.create_task(follow_turns(mail, changed, Turns()))
         try:
             await server.serve_forever()
         finally:
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
+            for task in (worker, follower):
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
             await waker.stop()
             mail.close()
 

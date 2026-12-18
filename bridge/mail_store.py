@@ -336,18 +336,70 @@ class MailStore:
                 if waits_for:
                     self.db.execute("UPDATE messages SET retry_at = 0, retry_attempts = 0 WHERE id = ?", (message_id,))
                     return {"id": message_id, "status": "held", "message": None, "waits_for": waits_for}
-                until = now + READ_NOTICE_RETRY
-                self.db.execute(
-                    "UPDATE messages SET read_at = ?, retry_at = max(retry_at, ?), busy_until = ? WHERE id = ?",
-                    (utc_timestamp(now), until, until, message_id),
-                )
-                if row["kind"] == "answer":
-                    self.db.execute(
-                        """UPDATE messages SET retry_at = max(retry_at, ?), busy_until = ? WHERE recipient = ?
-                           AND id = (SELECT about FROM messages WHERE id = ?)""",
-                        (until, until, recipient, row["reply_to"]),
-                    )
+                self.take(row, now)
         return {"id": message_id, "status": "available", "message": self.message(row)}
+
+    def take(self, row, now):
+        until = now + READ_NOTICE_RETRY
+        self.db.execute(
+            "UPDATE messages SET read_at = ?, retry_at = max(retry_at, ?), busy_until = ? WHERE id = ?",
+            (utc_timestamp(now), until, until, row["id"]),
+        )
+        if row["kind"] == "answer":
+            self.db.execute(
+                """UPDATE messages SET retry_at = max(retry_at, ?), busy_until = ? WHERE recipient = ?
+                   AND id = (SELECT about FROM messages WHERE id = ?)""",
+                (until, until, row["recipient"], row["reply_to"]),
+            )
+
+    def followed(self):
+        grouped = {}
+        for row in self.db.execute(
+            """SELECT id, recipient FROM messages WHERE acknowledged = 0 AND notified_at IS NOT NULL
+               AND instr(recipient, ':') > 0"""
+        ):
+            grouped.setdefault(row["recipient"], set()).add(row["id"])
+        return grouped
+
+    def taken(self, recipient, message_id, now):
+        with self.db:
+            row = self.row(message_id)
+            if row is None or row["recipient"] != recipient or row["acknowledged"] or row["read_at"]:
+                return False
+            self.take(row, now)
+            return True
+
+    def keep_busy(self, message_id, until):
+        with self.db:
+            self.db.execute(
+                """UPDATE messages SET retry_at = max(retry_at, ?), busy_until = max(busy_until, ?)
+                   WHERE id = ? AND acknowledged = 0""", (until, until, message_id))
+
+    def close_turn(self, recipient, message_id, report):
+        with self.db:
+            row = self.row(message_id)
+            if row is None or row["recipient"] != recipient or row["acknowledged"]:
+                return None
+            if self.db.execute(
+                "SELECT 1 FROM messages WHERE sender = ? AND about = ? AND kind = 'question' AND acknowledged = 0",
+                (recipient, message_id),
+            ).fetchone():
+                return None
+            self.db.execute("UPDATE messages SET acknowledged = 1 WHERE id = ?", (message_id,))
+            if report is None or row["reply_to"] or row["kind"] in ("answer", "update", "report"):
+                return None
+            question = row["kind"] == "question"
+            if not question and self.db.execute(
+                """SELECT 1 FROM messages WHERE sender = ? AND recipient = ? AND (kind IS NULL OR kind = 'urgent')
+                   AND rowid > (SELECT rowid FROM messages WHERE id = ?) LIMIT 1""",
+                (recipient, row["sender"], message_id),
+            ).fetchone():
+                return None
+            try:
+                return self.insert(recipient, row["sender"], report, reply_to=message_id,
+                                   kind="answer" if question else "report")
+            except BridgeError:
+                return None
 
     def status(self, session, message_id):
         row = self.db.execute(

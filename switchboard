@@ -4300,6 +4300,7 @@ function renderThread() {
     if (m.kind === "question") who += ", вопрос";
     else if (m.kind === "answer") who += ", ответ на вопрос";
     else if (m.kind === "urgent") who += ", срочное";
+    else if (m.kind === "report") who += ", справка моста";
     else if (m.reply) who += ", ответ";
     if (m.task_update) who += ", смена статуса";
     const task = m.task_state || m.task_update;

@@ -119,7 +119,8 @@ class WakeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((call["cwd"], call["profile"]), (str(self.project), str(self.work)))
             self.assertEqual(call["argv"][call["argv"].index("--permission-mode") + 1], "plan")
             self.assertIn(f"--as {CLAUDE}:*)", call["argv"][call["argv"].index("--allowedTools") + 1])
-            self.assertIn(f"read {posted['queued']}", call["frame"]["message"]["content"])
+            self.assertIn(f"ID сообщения {posted['queued']}", call["frame"]["message"]["content"])
+            self.assertIn("Вопрос", call["frame"]["message"]["content"])
             self.assertEqual(mail.status(CODEX, posted["queued"])["notice_attempts"], 1)
             self.assertEqual(list((self.work / "sessions").glob("*.json")), [])
 
