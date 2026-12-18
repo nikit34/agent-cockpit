@@ -1,12 +1,14 @@
 """Follow session transcripts to see when bridge mail reached the model and how that turn ended."""
 
 from contextlib import suppress
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import time
 
+from mail_store import BridgeError
 from wake import transcripts
 
 START_WINDOW = 4 * 1024 * 1024
@@ -18,6 +20,12 @@ SETTLE = 3
 MARK = re.compile(r"(?:ID сообщения|[Mm]essage ID|\bread) ([0-9a-f]{32})")
 BRIDGE = re.compile(r"через мост|через бридж|[Bb]ridge message|ID сообщения [0-9a-f]{32}|[Mm]essage ID [0-9a-f]{32}")
 SERVICE = ("<", "Side conversation boundary")
+APPROVAL_WINDOW = 8 * 1024 * 1024
+MAX_APPROVAL_AGE = 2 * 3600
+MAX_APPROVAL_TEXT = 8000
+MAX_APPROVAL_CONTEXT = 1500
+HIDDEN = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
+PASTED = re.compile(r"<pasted_content\b[^>]*>.*?</pasted_content>", re.S)
 
 
 def codex_home():
@@ -42,6 +50,73 @@ def claude_text(content):
     if isinstance(content, list):
         return "\n".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text")
     return ""
+
+
+def tail_records(path, window):
+    with open(path, "rb") as journal:
+        size = journal.seek(0, os.SEEK_END)
+        start = max(0, size - window)
+        journal.seek(start)
+        lines = journal.read().splitlines()
+    records = []
+    for line in lines[1:] if start else lines:
+        with suppress(ValueError):
+            record = json.loads(line)
+            if isinstance(record, dict) and record.get("uuid"):
+                records.append(record)
+    return records
+
+
+def typed_text(record):
+    content = (record.get("message") or {}).get("content")
+    parts = [content] if isinstance(content, str) else [
+        part.get("text", "") for part in content or [] if isinstance(part, dict) and part.get("type") == "text"]
+    own = []
+    for part in parts:
+        part = PASTED.sub("[...]", HIDDEN.sub("", part)).strip()
+        if part:
+            own.append(part)
+    return "\n".join(own)
+
+
+def user_words(path, now=None):
+    now = time.time() if now is None else now
+    try:
+        records = tail_records(path, APPROVAL_WINDOW)
+    except OSError as error:
+        raise BridgeError(f"Cannot read the journal of this session: {error}") from error
+    chain = {record["uuid"]: record for record in records if not record.get("isSidechain")}
+    current = next((record for record in reversed(records) if record["uuid"] in chain), None)
+    words, text, context, seen = None, "", "", set()
+    while current is not None and current["uuid"] not in seen:
+        seen.add(current["uuid"])
+        if words is None:
+            if (current.get("type") == "user" and not current.get("isMeta")
+                    and (current.get("origin") or {}).get("kind") == "human"):
+                text = typed_text(current)
+                if text:
+                    words = current
+        elif current.get("type") == "assistant":
+            context = claude_text((current.get("message") or {}).get("content")).strip()
+            if context:
+                break
+        current = chain.get(current.get("parentUuid"))
+    if words is None:
+        raise BridgeError("No message typed by the user was found in the recent journal of this session")
+    if text.startswith("<"):
+        raise BridgeError("The user's last message is a command, a paste or a scheduled task, not words typed by the user")
+    if len(text) > MAX_APPROVAL_TEXT:
+        raise BridgeError("The user's last message is too long to pass on; ask the user for a short approval")
+    try:
+        at = datetime.fromisoformat(words["timestamp"].replace("Z", "+00:00"))
+    except (KeyError, AttributeError, ValueError) as error:
+        raise BridgeError("The user's last message has no time in the journal") from error
+    if now - at.timestamp() > MAX_APPROVAL_AGE:
+        raise BridgeError("The user's last message is older than two hours; ask the user to confirm again")
+    if len(context) > MAX_APPROVAL_CONTEXT:
+        context = "[...] " + re.sub(r"^\S*\s+", "", context[-MAX_APPROVAL_CONTEXT:], count=1)
+    return {"text": text, "at": at.astimezone(timezone.utc).isoformat(timespec="seconds"), "context": context,
+            "prompt": words["uuid"], "suggested": words.get("promptSource") == "suggestion_accepted"}
 
 
 class Follower:

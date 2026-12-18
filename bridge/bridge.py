@@ -13,8 +13,8 @@ import sys
 import time
 
 from mail_store import LANGUAGES, READ_NOTICE_RETRY, TASK_ACTIONS, BridgeError, MailStore
-from session_routes import address, claude_sessions, current_session, deliver, discover, report
-from turns import Turns
+from session_routes import address, claude_sessions, current_session, deliver, descends, discover, report
+from turns import Turns, locate, user_words
 from wake import RECHECK_OPEN, Waker, closed_session, reader_command
 
 SOCKET = Path(__file__).with_name("bridge.sock")
@@ -29,6 +29,8 @@ BUSY_RECHECK = 300
 THROTTLE = 60
 PICKUP = 90
 GATE_RECHECK = 3
+SOL_LOCAL = 0
+LOCAL_PEERPID = 2
 
 
 MESSAGE_OPS = ("read", "reply", "ack", "status", "retry", "task")
@@ -104,6 +106,31 @@ def message_text(request):
     return text
 
 
+def peer_pid(writer):
+    sock = writer.get_extra_info("socket")
+    with suppress(AttributeError, OSError):
+        return sock.getsockopt(SOL_LOCAL, LOCAL_PEERPID)
+    return None
+
+
+def user_approval(actor, pid):
+    if not actor.startswith("claude:"):
+        raise BridgeError("The bridge takes the user's words only from the journal of a Claude session")
+    session = next((peer for peer in claude_sessions() if peer["address"] == actor), None)
+    if session is None:
+        raise BridgeError("This Claude session is not running, so the bridge cannot check who sends the approval")
+    if not pid or not descends(pid, session["pid"]):
+        raise BridgeError("Pass the user's words from that Claude session itself, not with --as from another process")
+    path = locate(actor)
+    if path is None:
+        raise BridgeError("The journal of this Claude session was not found")
+    return user_words(path, time.time())
+
+
+def shown(approval):
+    return {"text": approval["text"], "at": approval["at"]}
+
+
 async def recipient_state(target):
     engine, session = target.split(":", 1)
     if engine != "claude":
@@ -143,7 +170,7 @@ async def find_recipient(actor, request, codex):
     return target
 
 
-async def route_request(mail, changed, request, codex):
+async def route_request(mail, changed, request, codex, peer=None):
     op = request["op"]
     if op == "peers":
         engine = request.get("engine")
@@ -158,6 +185,12 @@ async def route_request(mail, changed, request, codex):
 
     actor = address(request.get("as"))
     message_id = request.get("id")
+    if request.get("approval") is True and op not in ("post", "reply"):
+        raise BridgeError("The user's words can be passed only with post or reply")
+    approval = None
+    if request.get("approval") is True:
+        message_text(request)
+        approval = await asyncio.to_thread(user_approval, actor, peer)
     if op == "status":
         return mail.status(actor, message_id)
     if op == "tasks":
@@ -181,9 +214,12 @@ async def route_request(mail, changed, request, codex):
         changed.set()
         return {"acknowledged": message_id}
     if op == "reply":
-        reply_id = mail.reply(actor, message_id, message_text(request))
+        reply_id = mail.reply(actor, message_id, message_text(request), approval=approval)
         changed.set()
-        return {"queued_reply": reply_id, "acknowledged": message_id}
+        answer = {"queued_reply": reply_id, "acknowledged": message_id}
+        if approval:
+            answer["approval"] = shown(approval)
+        return answer
     if op == "ask":
         body = message_text(request)
         if isinstance(request.get("to"), str) and MESSAGE_ID.fullmatch(request["to"]):
@@ -201,9 +237,11 @@ async def route_request(mail, changed, request, codex):
         raise BridgeError("Expected a boolean track_task flag")
     if track is None:
         track = bool(TASK_HEADER.match(body.lstrip()))
-    queued = mail.post(actor, target, body, task=track, urgent=request.get("urgent") is True)
+    queued = mail.post(actor, target, body, task=track, urgent=request.get("urgent") is True, approval=approval)
     changed.set()
     answer = {"queued": queued, "to": target, **await recipient_state(target)}
+    if approval:
+        answer["approval"] = shown(approval)
     if waits_for := mail.status(actor, queued)["waits_for"]:
         answer["waits_for"] = waits_for
     if track:
@@ -343,7 +381,7 @@ async def serve(path, database, codex, claude=None):
                 await write_frame(writer, {"ok": True})
                 return
             if operation in ROUTED_OPS:
-                await write_frame(writer, await route_request(mail, changed, request, codex))
+                await write_frame(writer, await route_request(mail, changed, request, codex, peer_pid(writer)))
                 return
             role = request.get("as")
             if not isinstance(role, str) or role not in PEERS:
@@ -419,6 +457,8 @@ async def client(args):
             request["as"] = args.actor or current_session()
         if args.command in ("post", "ask"):
             request.update(to=args.to, project=str(args.project.resolve()))
+        if args.command in ("post", "reply") and args.approval:
+            request["approval"] = True
         if args.command == "post":
             request["urgent"] = args.urgent
             if args.track_task is not None:
@@ -502,12 +542,16 @@ def main():
     kind.add_argument("--task", dest="track_task", action="store_true", default=None, help="Track work separately from delivery")
     kind.add_argument("--info", dest="track_task", action="store_false", help="Send plain mail even with a task heading")
     post.add_argument("--urgent", action="store_true", help="Go ahead of queued mail to stop or correct current work")
+    post.add_argument("--approval", action="store_true", help="Attach the user's last typed message from this Claude session")
     ask = commands.add_parser("ask", help="Send a question from stdin; its answer comes back ahead of other mail")
     ask.add_argument("to", metavar="MESSAGE_ID|ADDRESS", help="The incoming message to ask about, or a session address")
     ask.add_argument("--project", type=Path, default=Path.cwd())
     for operation in ("read", "reply", "ack"):
         message = commands.add_parser(operation)
         message.add_argument("message_id")
+        if operation == "reply":
+            message.add_argument("--approval", action="store_true",
+                                 help="Attach the user's last typed message from this Claude session")
     status = commands.add_parser("status", help="Show delivery and, when tracked, the current task state")
     status.add_argument("message_id")
     task = commands.add_parser("task", help="Update a task using a brief note from stdin")

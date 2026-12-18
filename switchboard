@@ -1789,6 +1789,7 @@ def bridge_rows(info, where, params, limit):
         fields = ["id", "sender", "recipient", "substr(body, 1, %d) AS body" % BRIDGE_TEXT, "length(body) AS size",
                   "created_at", "reply_to", "acknowledged"]
         fields += [name if name in cols else "NULL AS %s" % name for name in ("notified_at", "read_at", "retry_attempts", "kind")]
+        fields.append("approval IS NOT NULL AS approval" if "approval" in cols else "0 AS approval")
         if db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_events'").fetchone():
             fields += [
                 """(SELECT state FROM task_events WHERE task_id = messages.id
@@ -1904,7 +1905,7 @@ def bridge_state():
         if len(p["messages"]) < BRIDGE_KEEP:
             p["messages"].append({"id": row["id"], "to": to, "at": row["created_at"], "status": status,
                                   "text": row["body"] or "", "size": row["size"] or 0, "reply": bool(row["reply_to"]),
-                                  "kind": row.get("kind"),
+                                  "kind": row.get("kind"), "approval": bool(row.get("approval")),
                                   "task_state": row.get("task_state"), "task_update": row.get("task_update")})
     ordered = sorted(pairs.values(), key=lambda p: p["last"], reverse=True)
     groups = {}
@@ -4303,6 +4304,7 @@ function renderThread() {
     else if (m.kind === "report") who += ", справка моста";
     else if (m.reply) who += ", ответ";
     if (m.task_update) who += ", смена статуса";
+    if (m.approval) who += ", со словами пользователя";
     const task = m.task_state || m.task_update;
     const taskChip = task ? '<span class="chip">' + esc(TASK_STATE[task] || task) + "</span>" : "";
     const asks = m.kind === "question" && m.status !== "acknowledged" ? '<span class="chip queued">ждет ответа</span>' : "";

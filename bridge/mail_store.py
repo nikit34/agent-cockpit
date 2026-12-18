@@ -2,6 +2,7 @@
 
 from datetime import datetime, timezone
 import fcntl
+import json
 from math import inf
 import os
 import sqlite3
@@ -106,6 +107,7 @@ class MailStore:
                 ("kind", "TEXT"),
                 ("about", "TEXT"),
                 ("busy_until", "REAL NOT NULL DEFAULT 0"),
+                ("approval", "TEXT"),
             ):
                 if name not in columns:
                     self.db.execute(f"ALTER TABLE messages ADD COLUMN {name} {definition}")
@@ -133,6 +135,8 @@ class MailStore:
             item["kind"] = row["kind"]
         if row["reply_to"]:
             item["reply_to"] = row["reply_to"]
+        if row["approval"]:
+            item["approval"] = json.loads(row["approval"])
         event = self.db.execute(
             "SELECT task_id, revision, state FROM task_events WHERE notice_id = ?", (row["id"],)
         ).fetchone()
@@ -206,18 +210,26 @@ class MailStore:
             raise BridgeError(f"Your question {question['id']} about this message has no answer yet; wait for the answer, "
                               f"or withdraw the question with ack {question['id']}")
 
-    def insert(self, sender, recipient, body, reply_to=None, kind=None, about=None):
+    def insert(self, sender, recipient, body, reply_to=None, kind=None, about=None, approval=None):
         count = self.db.execute(
             "SELECT count(*) FROM messages WHERE recipient = ? AND acknowledged = 0", (recipient,)
         ).fetchone()[0]
         if count >= self.max_pending and kind != "answer":
             raise BridgeError("Recipient inbox is full")
+        if approval is not None:
+            used = self.db.execute(
+                "SELECT id FROM messages WHERE json_extract(approval, '$.prompt') = ?", (approval["prompt"],)
+            ).fetchone()
+            if used:
+                raise BridgeError(f"These words of the user were already passed in message {used['id']}; "
+                                  "an approval covers one message, ask the user again")
         message_id = uuid.uuid4().hex
         created_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         self.db.execute(
-            """INSERT INTO messages (id, sender, recipient, body, created_at, reply_to, kind, about)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (message_id, sender, recipient, body, created_at, reply_to, kind, about),
+            """INSERT INTO messages (id, sender, recipient, body, created_at, reply_to, kind, about, approval)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            (message_id, sender, recipient, body, created_at, reply_to, kind, about,
+             None if approval is None else json.dumps(approval, ensure_ascii=False)),
         )
         return message_id
 
@@ -243,9 +255,9 @@ class MailStore:
             ).fetchone()
             return previous["id"] if previous else self.insert(sender, recipient, body, kind="question", about=about)
 
-    def post(self, sender, recipient, body, *, task=False, urgent=False):
+    def post(self, sender, recipient, body, *, task=False, urgent=False, approval=None):
         with self.db:
-            message_id = self.insert(sender, recipient, body, kind="urgent" if urgent else None)
+            message_id = self.insert(sender, recipient, body, kind="urgent" if urgent else None, approval=approval)
             if task:
                 self.db.execute(
                     """INSERT INTO task_events (task_id, revision, state, actor, note, at)
@@ -468,7 +480,7 @@ class MailStore:
             self.require_answers(session, message_id)
             self.db.execute("UPDATE messages SET acknowledged = 1 WHERE id = ?", (message_id,))
 
-    def reply(self, recipient, message_id, body):
+    def reply(self, recipient, message_id, body, approval=None):
         with self.db:
             original = self.db.execute(
                 "SELECT * FROM messages WHERE recipient = ? AND id = ?", (recipient, message_id)
@@ -485,7 +497,7 @@ class MailStore:
                 raise BridgeError("This question was withdrawn" if question else "Message was already acknowledged")
             self.require_answers(recipient, message_id)
             reply_id = self.insert(recipient, original["sender"], body, reply_to=message_id,
-                                   kind="answer" if question else None)
+                                   kind="answer" if question else None, approval=approval)
             self.db.execute("UPDATE messages SET acknowledged = 1 WHERE id = ?", (message_id,))
             return reply_id
 
