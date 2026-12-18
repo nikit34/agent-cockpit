@@ -188,6 +188,23 @@ class TurnTests(unittest.TestCase):
         [report] = self.replies(goal)
         self.assertIn("Стенд поднят в центральном регионе", report["body"])
 
+    def test_answer_still_on_its_way_keeps_the_message_open(self):
+        goal = self.notified(CLAUDE, CODEX, "Подними стенд")
+        self.mail.read(CODEX, goal, time.time())
+        question = self.mail.ask(CODEX, "Какой регион?", about=goal)
+        answer = self.mail.reply(CLAUDE, question, "Центральный")
+        self.deliver(answer)
+        self.codex_turn(self.notice(goal), final="Жду ответа про регион")
+        self.step()
+        self.assertEqual(self.mail.status(CLAUDE, goal)["status"], "read")
+        self.assertEqual(self.replies(goal), [])
+
+        self.codex_turn(self.notice(answer), final="Стенд поднят")
+        self.step()
+        self.assertEqual(self.mail.status(CODEX, answer)["status"], "acknowledged")
+        [report] = self.replies(goal)
+        self.assertIn("Стенд поднят", report["body"])
+
     def test_question_without_a_reply_gets_the_last_text_as_its_answer(self):
         question = self.mail.ask(CODEX, "Применять план?", recipient=CLAUDE)
         self.deliver(question)

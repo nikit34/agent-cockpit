@@ -381,7 +381,9 @@ class MailStore:
             if row is None or row["recipient"] != recipient or row["acknowledged"]:
                 return None
             if self.db.execute(
-                "SELECT 1 FROM messages WHERE sender = ? AND about = ? AND kind = 'question' AND acknowledged = 0",
+                """SELECT 1 FROM messages AS question WHERE sender = ? AND about = ? AND kind = 'question'
+                   AND (acknowledged = 0 OR EXISTS (SELECT 1 FROM messages AS answer
+                                                    WHERE answer.reply_to = question.id AND answer.acknowledged = 0))""",
                 (recipient, message_id),
             ).fetchone():
                 return None
