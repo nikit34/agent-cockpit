@@ -2340,14 +2340,36 @@ def acct_save_dirmap(data):
     acct_write_json(os.path.join(acct_root(), ".dirmap.json"), data)
 
 
-def acct_lookup(cwd):
+def acct_binding(cwd, data=None):
     cwd = os.path.realpath(cwd)
     best, match = "", ""
-    for directory, name in acct_dirmap().items():
+    for directory, name in (acct_dirmap() if data is None else data).items():
         if cwd == directory or cwd.startswith(directory.rstrip("/") + os.sep):
             if len(directory) > len(best):
                 best, match = directory, name
-    return match
+    return best, match
+
+
+def acct_lookup(cwd):
+    return acct_binding(cwd)[1]
+
+
+def acct_misplaced(data=None):
+    data = acct_dirmap() if data is None else data
+    out = []
+    for name in acct_names():
+        for path in glob.glob(os.path.join(acct_dir(name), "sessions", "*.json")):
+            rec = load_json(path, {}) or {}
+            pid = rec.get("pid") if isinstance(rec, dict) else None
+            cwd = rec.get("cwd") if isinstance(rec, dict) else None
+            if not isinstance(pid, int) or not isinstance(cwd, str) or not pid_alive(pid):
+                continue
+            directory, bound = acct_binding(cwd, data)
+            if bound and bound != name and os.path.isdir(acct_dir(bound)):
+                title = rec.get("name")
+                out.append({"account": name, "bound": bound, "dir": directory, "cwd": cwd, "pid": pid,
+                            "title": title if isinstance(title, str) else ""})
+    return out
 
 
 def acct_bound_dirs(name, data=None):
@@ -3052,17 +3074,9 @@ def acct_cmd_doctor(args):
             print("WARN привязка %s -> %s: папки нет" % (acct_home(directory), name))
         else:
             print("OK   %-12s %s" % ("привязка", "%s -> %s" % (acct_home(directory), name)))
-    for name in acct_names():
-        for path in glob.glob(os.path.join(acct_dir(name), "sessions", "*.json")):
-            data = load_json(path, {}) or {}
-            pid = data.get("pid") if isinstance(data, dict) else None
-            cwd = data.get("cwd") if isinstance(data, dict) else None
-            if not isinstance(pid, int) or not isinstance(cwd, str) or not pid_alive(pid):
-                continue
-            bound = acct_lookup(cwd)
-            if bound and bound != name and os.path.isdir(acct_dir(bound)):
-                print("WARN в %s идет сессия в аккаунте %s, а папка привязана к %s. Перенеси ее командой !%s move %s внутри сессии"
-                      % (acct_home(cwd), name, bound, ACCT_PROG, bound))
+    for rec in acct_misplaced():
+        print("WARN в %s идет сессия в аккаунте %s, а папка привязана к %s. Перенеси ее командой !%s move %s внутри сессии"
+              % (acct_home(rec["cwd"]), rec["account"], rec["bound"], ACCT_PROG, rec["bound"]))
     legacy_dir = os.path.join(acct_base(), "profiles")
     if glob.glob(os.path.join(legacy_dir, "*.json")) or os.path.exists(os.path.join(legacy_dir, ".factory-credentials.bak")):
         print("FAIL в %s остались старые копии входа открытым текстом" % legacy_dir)
@@ -3224,9 +3238,24 @@ def acct_cli():
     return shlex.quote(os.path.realpath(__file__))
 
 
+def acct_away(data):
+    groups = {}
+    for rec in acct_misplaced(data):
+        key = (rec["bound"], rec["dir"], rec["account"])
+        group = groups.setdefault(key, {"short": acct_home(rec["dir"]), "account": rec["account"], "count": 0, "titles": [],
+                                        "move": "!%s acct move %s" % (acct_cli(), rec["bound"])})
+        group["count"] += 1
+        group["titles"].append(rec["title"] or "pid %d" % rec["pid"])
+    out = {}
+    for key in sorted(groups):
+        out.setdefault(key[0], []).append(groups[key])
+    return out
+
+
 def accounts_state():
     active = acct_active()
     data = acct_dirmap()
+    away = acct_away(data)
     items = []
     for name in acct_names():
         folder = acct_dir(name)
@@ -3251,6 +3280,7 @@ def accounts_state():
             "logged_in": bool(has_cred and email),
             "dirs": [{"path": d, "short": acct_home(d), "missing": not os.path.isdir(d)} for d in acct_bound_dirs(name, data)],
             "sessions": acct_live_sessions(folder),
+            "away": away.get(name, []),
             "saved_email": saved if saved and email and saved != email else "",
         })
     base_account = acct_base_config().get("oauthAccount") or {}
@@ -3610,6 +3640,7 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
 .dirchip button:hover { color: var(--err); }
 .ac .prob { color: var(--err); font-size: 12.5px; flex: 1; }
 .ac .drift { color: var(--warn); font-size: 12.5px; flex: 1; min-width: 0; }
+.ac .drift code { white-space: nowrap; font-family: var(--mono); font-size: 12px; background: var(--node); border: 1px solid var(--line); border-radius: 6px; padding: 1px 6px; }
 .ac .tag, .sess .main { font-size: 11.5px; font-weight: 550; color: var(--accent); border: 1px solid var(--accent); border-radius: 20px; padding: 0 8px; white-space: nowrap; }
 .sess .main { margin-left: 6px; vertical-align: 1px; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -4450,6 +4481,14 @@ function sessionsText(n) {
   return n ? "запущено " + n + " " + plural(n, "сессия", "сессии", "сессий") : "";
 }
 
+function awayHtml(s) {
+  const what = s.count === 1 ? "идет сессия" : "идут " + s.count + " " + plural(s.count, "сессия", "сессии", "сессий");
+  return '<div class="arow"><span class="drift" title="' + esc(s.titles.join("\n")) + '">В ' + esc(s.short) + " " + what +
+    " под " + esc(s.account) + ". Чтобы " + (s.count === 1 ? "она перешла" : "они перешли") + " сюда, выполни в " +
+    (s.count === 1 ? "ней" : "каждой") + " <code>" + esc(s.move) + "</code></span>" +
+    '<button class="ghost" data-acopytext="' + esc(s.move) + '">Скопировать</button></div>';
+}
+
 function dirEditor(name) {
   return '<div class="arow"><input id="aedit" placeholder="~/папка" autocomplete="off" spellcheck="false">' +
     '<button class="primary" data-abind="' + esc(name) + '">Привязать</button><button data-acancel>Отмена</button></div>';
@@ -4472,8 +4511,9 @@ function acctHtml(a) {
   const main = a.logged_in
     ? '<button data-aclaude="' + esc(a.name) + '">Открыть claude</button><button data-alogin="' + esc(a.name) + '">Войти заново</button>'
     : '<button class="primary" data-alogin="' + esc(a.name) + '">Войти</button>';
+  const away = (a.away || []).map(awayHtml).join("");
   const acts = '<div class="arow foot">' + main + '<span class="grow"></span><button class="ghost" data-arm="' + esc(a.name) + '">Удалить</button></div>';
-  return '<div class="ac' + (a.active ? " main" : "") + '">' + head + (about ? '<div class="sub">' + esc(about) + "</div>" : "") + dirRow + prob + acts + "</div>";
+  return '<div class="ac' + (a.active ? " main" : "") + '">' + head + (about ? '<div class="sub">' + esc(about) + "</div>" : "") + dirRow + prob + away + acts + "</div>";
 }
 
 function looseHtml(l) {
@@ -4561,7 +4601,8 @@ $("accts").addEventListener("click", (e) => {
   const btn = e.target.closest("button");
   if (!btn || aacting) return;
   const d = btn.dataset;
-  if (d.ause) aact("/api/accounts/use", {name: d.ause});
+  if (d.acopytext) copyText(d.acopytext).then(() => toast("Команда скопирована"), () => toast(d.acopytext, "warn"));
+  else if (d.ause) aact("/api/accounts/use", {name: d.ause});
   else if (d.aunbind) aact("/api/accounts/unbind", {dir: d.aunbind});
   else if (d.apick) pickFolder(d.apick);
   else if (d.abind !== undefined) { const v = editValue(); if (v) aact("/api/accounts/bind", {name: d.abind, dir: v}); }
