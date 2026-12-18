@@ -352,6 +352,10 @@ class TurnTests(unittest.TestCase):
         self.assertEqual(self.handed([{"address": CLAUDE, "status": "busy"}]), [])
         self.assertEqual(self.handed([{"address": CLAUDE, "status": "idle"}]), [message_id])
 
+    def test_background_claude_session_with_running_shell_gets_mail(self):
+        message_id = self.mail.post(CODEX, CLAUDE, "Отчет готов")
+        self.assertEqual(self.handed([{"address": CLAUDE, "status": "shell"}]), [message_id])
+
     def test_recipient_waits_until_its_journal_was_looked_up(self):
         message_id = self.mail.post(CLAUDE, CODEX, "Собери отчет")
         self.write(CODEX, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "long"}})

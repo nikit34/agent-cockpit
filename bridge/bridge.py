@@ -231,7 +231,7 @@ async def wait_for_session(mail, waker, item):
 
 def ready(mail, turns, recipient, now, states):
     if recipient.startswith("claude:"):
-        if states.get(recipient) not in (None, "idle"):
+        if states.get(recipient) == "busy":
             return False
     elif not turns.idle(recipient, now):
         return False
