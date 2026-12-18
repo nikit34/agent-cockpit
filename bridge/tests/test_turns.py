@@ -4,7 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import bridge
 from mail_store import READ_NOTICE_RETRY, MailStore
@@ -305,6 +305,63 @@ class TurnTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         lookup.poll({CODEX: {"x"}}, now + turns.LOOKUP_AGAIN + 1)
         self.assertEqual(len(calls), 2)
+
+    def handed(self, states=(), to=None):
+        deliver = AsyncMock(return_value=True)
+        changed = asyncio.Event()
+
+        async def run():
+            with patch.object(bridge, "deliver", deliver), patch.object(bridge, "claude_sessions", return_value=list(states)), \
+                    patch.object(changed, "wait", side_effect=asyncio.CancelledError), patch.object(turns, "SETTLE", 0):
+                with self.assertRaises(asyncio.CancelledError):
+                    await bridge.forward_notices(self.mail, changed, "codex", self.root / "bridge.sock", None, self.turns)
+
+        with patch.object(turns, "SETTLE", 0):
+            self.step()
+        asyncio.run(run())
+        return [call.args[2]["id"] for call in deliver.await_args_list if to in (None, call.args[2]["to"])]
+
+    def take_in_turn(self, message_id):
+        self.codex_turn(self.notice(message_id))
+        with patch.object(turns, "SETTLE", 0):
+            self.step()
+
+    def test_busy_recipient_gets_mail_one_by_one_by_priority_after_its_turn(self):
+        self.write(CODEX, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "long"}})
+        earlier = self.notified(CODEX, CLAUDE, "Готов отчет")
+        self.mail.read(CLAUDE, earlier, time.time())
+        plain = self.mail.post(CLAUDE, CODEX, "Новое поручение")
+        reply = self.mail.reply(CLAUDE, earlier, "Отчет принят")
+        question = self.mail.ask(CLAUDE, "Какой регион у стенда?", recipient=CODEX)
+        self.assertEqual(self.handed(to=CODEX), [])
+
+        urgent = self.mail.post(CLAUDE, CODEX, "Стоп, ветка не та", urgent=True)
+        self.assertEqual(self.handed(to=CODEX), [urgent])
+        self.assertEqual(self.handed(to=CODEX), [])
+
+        self.take_in_turn(urgent)
+        self.assertEqual(self.handed(to=CODEX), [question])
+        self.assertEqual(self.handed(to=CODEX), [])
+        self.take_in_turn(question)
+        self.assertEqual(self.handed(to=CODEX), [reply])
+        self.take_in_turn(reply)
+        self.assertEqual(self.handed(to=CODEX), [plain])
+
+    def test_busy_claude_session_gets_mail_when_it_is_idle_again(self):
+        message_id = self.mail.post(CODEX, CLAUDE, "Проверь бэкапы")
+        self.assertEqual(self.handed([{"address": CLAUDE, "status": "busy"}]), [])
+        self.assertEqual(self.handed([{"address": CLAUDE, "status": "idle"}]), [message_id])
+
+    def test_recipient_waits_until_its_journal_was_looked_up(self):
+        message_id = self.mail.post(CLAUDE, CODEX, "Собери отчет")
+        self.write(CODEX, {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "long"}})
+        self.assertFalse(self.turns.idle(CODEX, time.time()))
+        self.assertEqual(self.handed(), [])
+        missing = turns.Turns(locator=lambda address: None)
+        missing.poll({CODEX: set()}, time.time())
+        self.assertTrue(missing.idle(CODEX, time.time()))
+        self.turns = missing
+        self.assertEqual(self.handed(), [message_id])
 
     def test_long_report_fits_into_one_message(self):
         text = session_routes.report("я" * 40_000, False, CLAUDE)

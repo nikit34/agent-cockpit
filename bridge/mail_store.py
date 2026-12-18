@@ -355,11 +355,20 @@ class MailStore:
     def followed(self):
         grouped = {}
         for row in self.db.execute(
-            """SELECT id, recipient FROM messages WHERE acknowledged = 0 AND notified_at IS NOT NULL
-               AND instr(recipient, ':') > 0"""
+            """SELECT id, recipient, notified_at FROM messages WHERE acknowledged = 0 AND instr(recipient, ':') > 0
+               AND (notified_at IS NOT NULL OR retry_attempts < ?)""", (MAX_NOTICE_ATTEMPTS,)
         ):
-            grouped.setdefault(row["recipient"], set()).add(row["id"])
+            ids = grouped.setdefault(row["recipient"], set())
+            if row["notified_at"] is not None:
+                ids.add(row["id"])
         return grouped
+
+    def awaiting_pickup(self, recipient, since):
+        return self.db.execute(
+            """SELECT 1 FROM messages WHERE recipient = ? AND acknowledged = 0 AND read_at IS NULL
+               AND notified_at IS NOT NULL AND last_attempt_at >= ? LIMIT 1""",
+            (recipient, utc_timestamp(since)),
+        ).fetchone() is not None
 
     def taken(self, recipient, message_id, now):
         with self.db:
@@ -483,7 +492,9 @@ class MailStore:
     def waiting_notices(self):
         return self.db.execute(
             """SELECT * FROM messages WHERE acknowledged = 0 AND retry_attempts < ? AND instr(recipient, ':') > 0
-               ORDER BY kind IS NULL, retry_at, rowid""", (MAX_NOTICE_ATTEMPTS,)
+               ORDER BY CASE WHEN kind = 'urgent' THEN 0 WHEN kind = 'answer' THEN 1 WHEN kind = 'question' THEN 2
+                             WHEN kind IS NOT NULL OR reply_to IS NOT NULL THEN 3 ELSE 4 END, rowid""",
+            (MAX_NOTICE_ATTEMPTS,)
         ).fetchall()
 
     def pending_notices(self, now):

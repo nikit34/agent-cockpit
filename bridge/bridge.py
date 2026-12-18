@@ -27,6 +27,8 @@ MAX_WAIT = 300
 FOLLOW_EVERY = 2
 BUSY_RECHECK = 300
 THROTTLE = 60
+PICKUP = 90
+GATE_RECHECK = 3
 
 
 MESSAGE_OPS = ("read", "reply", "ack", "status", "retry", "task")
@@ -227,12 +229,29 @@ async def wait_for_session(mail, waker, item):
     return True
 
 
-async def forward_notices(mail, changed, codex, path, waker=None):
+def ready(mail, turns, recipient, now, states):
+    if recipient.startswith("claude:"):
+        if states.get(recipient) not in (None, "idle"):
+            return False
+    elif not turns.idle(recipient, now):
+        return False
+    return not mail.awaiting_pickup(recipient, now - PICKUP)
+
+
+async def forward_notices(mail, changed, codex, path, waker=None, turns=None):
     while True:
         changed.clear()
+        gated = False
+        states = None
         for item in mail.pending_notices(time.time()):
             if not mail.is_pending(item["id"], time.time()):
                 continue
+            if turns is not None and item.get("kind") != "urgent":
+                if states is None:
+                    states = {peer["address"]: peer.get("status") for peer in claude_sessions()}
+                if not ready(mail, turns, item["to"], time.time(), states):
+                    gated = True
+                    continue
             if waker and await wait_for_session(mail, waker, item):
                 continue
             # Reserve before touching the destination. An interrupted attempt
@@ -252,6 +271,8 @@ async def forward_notices(mail, changed, codex, path, waker=None):
                 mail.record_notice(item["id"], time.time())
         next_notice = mail.next_notice_at()
         delay = None if next_notice is None else max(0, next_notice - time.time())
+        if gated:
+            delay = GATE_RECHECK if delay is None or delay <= 0 else min(delay, GATE_RECHECK)
         with suppress(TimeoutError):
             await asyncio.wait_for(changed.wait(), delay)
 
@@ -369,8 +390,9 @@ async def serve(path, database, codex, claude=None):
         mail = MailStore(database, MAX_PENDING)
         inboxes = {role: Inbox(mail, role) for role in PEERS}
         waker = Waker(changed, mail.has_unnotified, reader_command(path.resolve()), claude)
-        worker = asyncio.create_task(forward_notices(mail, changed, codex, path.resolve(), waker))
-        follower = asyncio.create_task(follow_turns(mail, changed, Turns()))
+        turns = Turns()
+        worker = asyncio.create_task(forward_notices(mail, changed, codex, path.resolve(), waker, turns))
+        follower = asyncio.create_task(follow_turns(mail, changed, turns))
         try:
             await server.serve_forever()
         finally:

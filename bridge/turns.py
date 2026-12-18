@@ -14,6 +14,7 @@ MAX_READ = 16 * 1024 * 1024
 ACTIVE = 120
 QUIET_END = 20
 LOOKUP_AGAIN = 30
+SETTLE = 3
 MARK = re.compile(r"(?:ID сообщения|[Mm]essage ID|\bread) ([0-9a-f]{32})")
 BRIDGE = re.compile(r"через мост|через бридж|[Bb]ridge message|ID сообщения [0-9a-f]{32}|[Mm]essage ID [0-9a-f]{32}")
 SERVICE = ("<", "Side conversation boundary")
@@ -63,9 +64,15 @@ class Follower:
         self.final = False
         self.seen = set()
         self.ended = {}
+        self.known = False
 
     def busy(self, now):
         return now - self.changed_at < ACTIVE
+
+    def idle(self, now):
+        if self.known:
+            return self.turn is None and now - self.changed_at >= SETTLE
+        return not self.busy(now)
 
     def poll(self, wanted, now=None):
         now = time.time() if now is None else now
@@ -162,6 +169,7 @@ class Follower:
         if kind == "task_started":
             self.start(payload.get("turn_id"))
             self.first = True
+            self.known = True
         elif kind == "message" and record.get("type") == "response_item":
             text = "\n".join(part.get("text", "") for part in payload.get("content") or [] if isinstance(part, dict))
             if payload.get("role") == "user":
@@ -178,6 +186,7 @@ class Follower:
                 self.text = payload["last_agent_message"]
             self.finish()
             self.turn = None
+            self.known = True
 
 
 class Turns:
@@ -185,6 +194,12 @@ class Turns:
         self.locator = locator
         self.followers = {}
         self.missing = {}
+
+    def idle(self, address, now):
+        follower = self.followers.get(address)
+        if follower is not None:
+            return follower.idle(now)
+        return address in self.missing
 
     def poll(self, followed, now=None):
         now = time.time() if now is None else now

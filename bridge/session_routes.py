@@ -51,7 +51,7 @@ def claude_sessions():
                     continue
                 session = address(f"claude:{row['sessionId']}")
                 peer = {"address": session, "cwd": row["cwd"], "name": row.get("name"),
-                        "pid": pid, "socket": str(socket_path.resolve())}
+                        "pid": pid, "socket": str(socket_path.resolve()), "status": row.get("status")}
                 # Multiple profiles can point at the same live session after a move.
                 # Prefer the newest running process if a saved UUID was resumed.
                 started = row.get("startedAt", 0)

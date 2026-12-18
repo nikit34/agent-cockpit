@@ -151,13 +151,13 @@ class QuestionTests(unittest.IsolatedAsyncioTestCase):
     async def test_urgent_message_goes_ahead_and_other_senders_do_not_wait(self):
         goal = await self.post(CLAUDE, CODEX, "Главное")
         await self.request("read", CODEX, id=goal)
-        await self.ask(CODEX, goal, "Куда?")
+        question = await self.ask(CODEX, goal, "Куда?")
         waiting = await self.post(CLAUDE, CODEX, "Потом")
         posted = await self.request("post", CLAUDE, to=CODEX, text="Стоп, ветка не та", urgent=True)
         self.assertNotIn("waits_for", posted)
         other = await self.post(OTHER, CODEX, "Из другой сессии")
         delivered = await self.delivered()
-        self.assertEqual(delivered[1:], [posted["queued"], other])
+        self.assertEqual(delivered, [posted["queued"], question, other])
         self.assertNotIn(waiting, delivered)
 
     async def test_already_queued_notice_yields_to_the_answer_and_is_sent_again(self):
