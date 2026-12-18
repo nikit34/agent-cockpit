@@ -237,6 +237,15 @@ class TurnTests(unittest.TestCase):
         self.assertGreaterEqual(row["busy_until"], later + READ_NOTICE_RETRY)
         self.assertEqual(self.replies(message_id), [])
 
+    def test_notice_left_in_the_queue_of_a_closed_session_is_sent_again(self):
+        message_id = self.notified(CODEX, CLAUDE, "Проверь бэкапы")
+        self.write(CLAUDE, {"type": "queue-operation", "operation": "enqueue", "content": self.notice(message_id)})
+        retry_at = self.mail.row(message_id)["retry_at"]
+        later = retry_at - 100
+        self.assertGreater(later, time.time() + turns.ACTIVE)
+        self.step(later)
+        self.assertEqual(self.mail.row(message_id)["retry_at"], retry_at)
+
     def test_quiet_after_the_final_answer_ends_a_claude_turn_without_a_duration_record(self):
         message_id = self.notified(CODEX, CLAUDE, "Проверь бэкапы")
         self.claude_turn(CLAUDE, "p1", self.notice(message_id), final="Готово", end=False)

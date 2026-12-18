@@ -283,14 +283,13 @@ def apply_turns(mail, followers, followed, now, throttle):
             ended = follower.ended.pop(message_id, None)
             if ended is not None:
                 follower.seen.discard(message_id)
-                follower.queued.discard(message_id)
                 moved = finish_turn(mail, recipient, message_id, ended) or moved
             elif throttle.get(message_id, 0) > now:
                 continue
             elif message_id in follower.seen and follower.busy(now):
                 mail.keep_busy(message_id, now + READ_NOTICE_RETRY)
                 throttle[message_id] = now + THROTTLE
-            elif message_id not in follower.seen and (message_id in follower.queued or follower.busy(now)):
+            elif message_id not in follower.seen and follower.busy(now):
                 mail.defer_notice(message_id, now + BUSY_RECHECK)
                 throttle[message_id] = now + THROTTLE
     open_ids = set().union(*followed.values()) if followed else set()

@@ -62,7 +62,6 @@ class Follower:
         self.text = None
         self.final = False
         self.seen = set()
-        self.queued = set()
         self.ended = {}
 
     def busy(self, now):
@@ -131,10 +130,7 @@ class Follower:
 
     def claude(self, record, wanted):
         kind = record.get("type")
-        if kind == "queue-operation":
-            if record.get("operation") == "enqueue":
-                self.queued |= self.found(str(record.get("content") or ""), wanted)
-        elif kind == "user":
+        if kind == "user":
             content = (record.get("message") or {}).get("content")
             if isinstance(content, list) and any(isinstance(part, dict) and part.get("type") == "tool_result" for part in content):
                 return
