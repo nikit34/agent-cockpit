@@ -13,8 +13,8 @@ import sys
 import time
 
 from mail_store import LANGUAGES, READ_NOTICE_RETRY, TASK_ACTIONS, BridgeError, MailStore
-from session_routes import address, claude_sessions, current_session, deliver, descends, discover, report
-from turns import Turns, locate, user_words
+from session_routes import address, claude_sessions, current_session, deliver, descends, discover, report, under_codex
+from turns import Turns, codex_words, locate, user_words
 from wake import RECHECK_OPEN, Waker, closed_session, reader_command
 
 SOCKET = Path(__file__).with_name("bridge.sock")
@@ -114,17 +114,19 @@ def peer_pid(writer):
 
 
 def user_approval(actor, pid):
-    if not actor.startswith("claude:"):
-        raise BridgeError("The bridge takes the user's words only from the journal of a Claude session")
-    session = next((peer for peer in claude_sessions() if peer["address"] == actor), None)
-    if session is None:
-        raise BridgeError("This Claude session is not running, so the bridge cannot check who sends the approval")
-    if not pid or not descends(pid, session["pid"]):
-        raise BridgeError("Pass the user's words from that Claude session itself, not with --as from another process")
+    engine = actor.split(":", 1)[0]
+    if engine == "claude":
+        session = next((peer for peer in claude_sessions() if peer["address"] == actor), None)
+        if session is None:
+            raise BridgeError("This Claude session is not running, so the bridge cannot check who sends the approval")
+        if not pid or not descends(pid, session["pid"]):
+            raise BridgeError("Pass the user's words from that Claude session itself, not with --as from another process")
+    elif not pid or not under_codex(pid):
+        raise BridgeError("Pass the user's words from that Codex session itself, not with --as from another process")
     path = locate(actor)
     if path is None:
-        raise BridgeError("The journal of this Claude session was not found")
-    return user_words(path, time.time())
+        raise BridgeError("The journal of this session was not found")
+    return (user_words if engine == "claude" else codex_words)(path, time.time())
 
 
 def shown(approval):
@@ -542,7 +544,7 @@ def main():
     kind.add_argument("--task", dest="track_task", action="store_true", default=None, help="Track work separately from delivery")
     kind.add_argument("--info", dest="track_task", action="store_false", help="Send plain mail even with a task heading")
     post.add_argument("--urgent", action="store_true", help="Go ahead of queued mail to stop or correct current work")
-    post.add_argument("--approval", action="store_true", help="Attach the user's last typed message from this Claude session")
+    post.add_argument("--approval", action="store_true", help="Attach the user's last typed message from this session")
     ask = commands.add_parser("ask", help="Send a question from stdin; its answer comes back ahead of other mail")
     ask.add_argument("to", metavar="MESSAGE_ID|ADDRESS", help="The incoming message to ask about, or a session address")
     ask.add_argument("--project", type=Path, default=Path.cwd())
@@ -551,7 +553,7 @@ def main():
         message.add_argument("message_id")
         if operation == "reply":
             message.add_argument("--approval", action="store_true",
-                                 help="Attach the user's last typed message from this Claude session")
+                                 help="Attach the user's last typed message from this session")
     status = commands.add_parser("status", help="Show delivery and, when tracked, the current task state")
     status.add_argument("message_id")
     task = commands.add_parser("task", help="Update a task using a brief note from stdin")

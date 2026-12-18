@@ -26,6 +26,12 @@ MAX_APPROVAL_TEXT = 8000
 MAX_APPROVAL_CONTEXT = 1500
 HIDDEN = re.compile(r"<system-reminder>.*?</system-reminder>", re.S)
 PASTED = re.compile(r"<pasted_content\b[^>]*>.*?</pasted_content>", re.S)
+CODEX_APPROVAL_WINDOW = 64 * 1024 * 1024
+CODEX_RECORDS = (b'"UserMessage"', b'"AgentMessage"', b'"task_started"')
+TYPED_CLIENT = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[0-9a-f]{4}-[0-9a-f]{12}")
+APART_TURNS = ("side_chat",)
+BRIDGE_NOTICE = re.compile(r"(?:ID сообщения|[Mm]essage ID) [0-9a-f]{32}")
+FORM_REPLY = re.compile(r"<send_user_message_question_reply>(.*)</send_user_message_question_reply>", re.S)
 
 
 def codex_home():
@@ -103,20 +109,80 @@ def user_words(path, now=None):
         current = chain.get(current.get("parentUuid"))
     if words is None:
         raise BridgeError("No message typed by the user was found in the recent journal of this session")
+    return checked_words(text, words.get("timestamp"), words["uuid"], context, now,
+                         suggested=words.get("promptSource") == "suggestion_accepted")
+
+
+def codex_words(path, now=None):
+    now = time.time() if now is None else now
+    try:
+        with open(path, "rb") as journal:
+            size = journal.seek(0, os.SEEK_END)
+            start = max(0, size - CODEX_APPROVAL_WINDOW)
+            journal.seek(start)
+            lines = journal.read().splitlines()
+    except OSError as error:
+        raise BridgeError(f"Cannot read the journal of this session: {error}") from error
+    triggers, context, words = {}, "", None
+    for line in lines[1:] if start else lines:
+        if not any(mark in line for mark in CODEX_RECORDS):
+            continue
+        try:
+            record = json.loads(line)
+        except ValueError:
+            continue
+        payload = record.get("payload") if isinstance(record, dict) else None
+        if not isinstance(payload, dict):
+            continue
+        if payload.get("type") == "task_started":
+            triggers[payload.get("turn_id")] = (payload.get("turn_attribution") or {}).get("turn_trigger")
+            continue
+        item = payload.get("item") if isinstance(payload.get("item"), dict) else {}
+        text = "\n".join(part.get("text", "") for part in item.get("content") or [] if isinstance(part, dict)).strip()
+        if not text:
+            continue
+        if item.get("type") == "AgentMessage":
+            context = text
+        elif (item.get("type") == "UserMessage" and TYPED_CLIENT.fullmatch(str(item.get("client_id") or ""))
+              and triggers.get(payload.get("turn_id")) not in APART_TURNS):
+            words = (text, record.get("timestamp"), item.get("id"), context)
+    if words is None:
+        raise BridgeError("No message typed by the user was found in the recent journal of this session")
+    text, stamp, prompt, context = words
+    form = FORM_REPLY.fullmatch(text)
+    if form:
+        try:
+            replies = [entry for entry in json.loads(form.group(1)) if isinstance(entry, dict)]
+        except ValueError:
+            replies = []
+        answers = [str(entry.get("answer") or "").strip() for entry in replies]
+        if not replies or not all(answers):
+            raise BridgeError("The user's last answer in a question form cannot be read")
+        text = "\n".join(answers)
+        context = "\n".join(str(entry.get("question") or "").strip() for entry in replies)
+    return checked_words(text, stamp, prompt, context, now, form=bool(form))
+
+
+def checked_words(text, stamp, prompt, context, now, suggested=False, form=False):
     if text.startswith("<"):
-        raise BridgeError("The user's last message is a command, a paste or a scheduled task, not words typed by the user")
+        raise BridgeError("The user's last message is a command, a paste, a form answer or a scheduled task, "
+                          "not words typed by the user")
+    if BRIDGE_NOTICE.search(text):
+        raise BridgeError("The user's last message looks like a bridge notice, not words typed by the user")
     if len(text) > MAX_APPROVAL_TEXT:
         raise BridgeError("The user's last message is too long to pass on; ask the user for a short approval")
+    if not prompt:
+        raise BridgeError("The user's last message has no ID in the journal")
     try:
-        at = datetime.fromisoformat(words["timestamp"].replace("Z", "+00:00"))
-    except (KeyError, AttributeError, ValueError) as error:
+        at = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except (AttributeError, ValueError) as error:
         raise BridgeError("The user's last message has no time in the journal") from error
     if now - at.timestamp() > MAX_APPROVAL_AGE:
         raise BridgeError("The user's last message is older than two hours; ask the user to confirm again")
     if len(context) > MAX_APPROVAL_CONTEXT:
         context = "[...] " + re.sub(r"^\S*\s+", "", context[-MAX_APPROVAL_CONTEXT:], count=1)
     return {"text": text, "at": at.astimezone(timezone.utc).isoformat(timespec="seconds"), "context": context,
-            "prompt": words["uuid"], "suggested": words.get("promptSource") == "suggestion_accepted"}
+            "prompt": prompt, "suggested": suggested, "form": form}
 
 
 class Follower:
