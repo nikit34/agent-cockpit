@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 import argparse
 import concurrent.futures
+import datetime
 import filecmp
 import getpass
 import glob
 import hashlib
 import http.server
 import json
+import mmap
 import os
 import platform
 import plistlib
@@ -2183,6 +2185,7 @@ ACCT_SHARED = (
 ACCT_SESSION_STATE = (
     "projects", "file-history", "todos", "tasks", "plans", "session-env", "shell-snapshots", "history.jsonl",
 )
+ACCT_JOB_RE = re.compile(r"^[0-9a-f]{8}$")
 ACCT_SUBCOMMANDS = {
     "accept-program", "agents", "attach", "auth", "auto-mode", "config", "daemon", "doctor", "gateway", "import",
     "install", "logs", "mcp", "migrate-installer", "plugin", "plugins", "purge", "remote-control", "respawn", "rm",
@@ -2367,8 +2370,83 @@ def acct_running():
                       for k in ("name", "sessionId", "procStart", "status", "version", "kind", "jobId")}
             out.append({"account": name, "cwd": cwd, "pid": pid, "title": fields["name"], "session": fields["sessionId"],
                         "proc_start": fields["procStart"], "status": fields["status"], "version": fields["version"],
-                        "kind": fields["kind"], "job": fields["jobId"]})
+                        "kind": fields["kind"], "job": fields["jobId"],
+                        "started": rec["startedAt"] / 1000 if isinstance(rec.get("startedAt"), (int, float)) else 0})
     return out
+
+
+ACCT_COPIED = {}
+
+
+def acct_history(folder, session):
+    found = glob.glob(os.path.join(folder, "projects", "*", glob.escape(session) + ".jsonl")) if session else []
+    return found[0] if found else ""
+
+
+def acct_iso(text):
+    try:
+        return datetime.datetime.fromisoformat((text or "").replace("Z", "+00:00")).timestamp()
+    except (AttributeError, TypeError, ValueError):
+        return 0
+
+
+def acct_copied_from(source, target):
+    key = (source, target)
+    if key in ACCT_COPIED:
+        return ACCT_COPIED[key]
+    marks = []
+    try:
+        with open(target, encoding="utf-8", errors="replace") as f:
+            for _, line in zip(range(500), f):
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict):
+                    marks += [rec[k] for k in ("uuid", "logicalParentUuid") if isinstance(rec.get(k), str) and len(rec[k]) == 36]
+                if len(marks) >= 20:
+                    break
+        with open(source, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            ACCT_COPIED[key] = any(data.find(m.encode("utf-8")) >= 0 for m in marks[:20])
+    except (OSError, ValueError):
+        return False
+    return ACCT_COPIED[key]
+
+
+def acct_last_answer(path):
+    try:
+        with open(path, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            at = data.rfind(b'"type":"assistant"')
+            if at < 0:
+                return 0
+            end = data.find(b"\n", at)
+            rec = json.loads(data[data.rfind(b"\n", 0, at) + 1:end if end >= 0 else len(data)])
+    except (OSError, ValueError):
+        return 0
+    return acct_iso(rec.get("timestamp")) if isinstance(rec, dict) else 0
+
+
+def acct_held_job(rec):
+    if rec["kind"] == "bg" or not rec["started"]:
+        return None
+    folder = acct_dir(rec["account"])
+    best = None
+    for path in glob.glob(os.path.join(folder, "jobs", "*", "state.json")):
+        job = load_json(path, None)
+        if not isinstance(job, dict) or job.get("forkParentSessionId") or job.get("cwd") != rec["cwd"]:
+            continue
+        created, session = acct_iso(job.get("createdAt")), job.get("sessionId")
+        number = os.path.basename(os.path.dirname(path))
+        if created <= rec["started"] or not isinstance(session, str) or not ACCT_JOB_RE.match(number):
+            continue
+        if best is None or created > best["created"]:
+            source, target = acct_history(folder, rec["session"]), acct_history(folder, session)
+            if session != rec["session"]:
+                if not source or not target or not acct_copied_from(source, target) or acct_last_answer(source) > created:
+                    continue
+            title = job.get("name")
+            best = {"created": created, "job": number, "session": session, "title": title if isinstance(title, str) else ""}
+    return best
 
 
 def acct_misplaced(data=None):
@@ -2399,8 +2477,16 @@ def acct_outdated(data=None):
     if not latest:
         return []
     moved = {r["pid"] for r in acct_misplaced(data)}
-    return [dict(r, latest=latest) for r in acct_running()
-            if r["pid"] not in moved and version_key(r["version"]) and version_key(r["version"]) < version_key(latest)]
+    running = acct_running()
+    out = []
+    for rec in running:
+        if rec["pid"] in moved or not version_key(rec["version"]) or version_key(rec["version"]) >= version_key(latest):
+            continue
+        held = acct_held_job(rec)
+        if held:
+            held["live"] = next((r for r in running if r["kind"] == "bg" and r["job"] == held["job"] and r["account"] == rec["account"]), None)
+        out.append(dict(rec, latest=latest, held=held))
+    return out
 
 
 def acct_bound_dirs(name, data=None):
@@ -2629,12 +2715,13 @@ def acct_proc_runner(pid):
     try:
         env = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
-        return 0, False
+        return 0, 0
     found = re.findall(r"(?:^|\s)CLAUDE_ACCT_RUNNER=(\d+)(?=\s|$)", env)
     runner = int(found[-1]) if found else 0
     if not runner or acct_parent_pid(pid) != runner:
-        return 0, False
-    return runner, bool(re.search(r"(?:^|\s)CLAUDE_ACCT_RUNNER_FRESH=1(?=\s|$)", env))
+        return 0, 0
+    fresh = re.findall(r"(?:^|\s)CLAUDE_ACCT_RUNNER_FRESH=(\d+)(?=\s|$)", env)
+    return runner, int(fresh[-1]) if fresh else 0
 
 
 def acct_proc_args(pid):
@@ -2700,7 +2787,7 @@ def acct_run(folder, rest):
         except (termios.error, OSError):
             tty = None
         env = dict(os.environ, CLAUDE_CONFIG_DIR=folder, CLAUDE_ACCT_RUNNER=str(os.getpid()),
-                   CLAUDE_ACCT_RUNNER_FRESH="1")
+                   CLAUDE_ACCT_RUNNER_FRESH="2")
         proc = subprocess.Popen([binary] + rest, env=env)
         handlers = {}
         for sig in (signal.SIGINT, signal.SIGQUIT):
@@ -2735,7 +2822,8 @@ def acct_run(folder, rest):
         acct_link_shared(folder)
         if os.path.isdir(move.get("cwd") or ""):
             os.chdir(move["cwd"])
-        rest = acct_resume_args(rest, session)
+        job = move.get("attach")
+        rest = ["attach", job] if isinstance(job, str) and ACCT_JOB_RE.match(job) else acct_resume_args(rest, session)
         print("\nПродолжаю сессию в аккаунте %s (%s)\n" % (name, acct_field(name, "email") or "-"), file=sys.stderr, flush=True)
 
 
@@ -3314,7 +3402,9 @@ def acct_stale(data):
     for rec in sorted(acct_outdated(data), key=lambda r: (version_key(r["version"]), r["title"], r["pid"])):
         out.setdefault(rec["account"], []).append({"pid": rec["pid"], "short": acct_home(rec["cwd"]), "title": rec["title"],
                                                    "version": rec["version"], "latest": rec["latest"], "status": rec["status"],
-                                                   "bg": rec["kind"] == "bg"})
+                                                   "bg": rec["kind"] == "bg",
+                                                   "held": (rec["held"]["title"] or rec["held"]["job"]) if rec["held"] else "",
+                                                   "held_status": rec["held"]["live"]["status"] if rec["held"] and rec["held"]["live"] else ""})
     return out
 
 
@@ -3449,30 +3539,39 @@ def acct_label(rec):
     return "«%s»" % rec["title"] if rec["title"] else "Сессия"
 
 
-def acct_has_history(folder, session):
-    return bool(glob.glob(os.path.join(folder, "projects", "*", glob.escape(session) + ".jsonl")))
-
-
-def acct_restart(rec, name, need_fresh):
+def acct_restart(rec, name, need, job=""):
     pid = rec["pid"]
-    if not acct_has_history(acct_dir(rec["account"]), rec["session"]):
+    if not job and not acct_history(acct_dir(rec["account"]), rec["session"]):
         raise UserError("%s еще без переписки, продолжать в ней нечего. Закрой ее и открой claude заново" % acct_label(rec))
     runner, fresh = acct_proc_runner(pid)
-    if runner and (fresh or not need_fresh):
+    if runner and fresh >= need:
         os.makedirs(acct_moves(), mode=0o700, exist_ok=True)
-        acct_write_json(os.path.join(acct_moves(), "%d.json" % pid), {"account": name, "session": rec["session"], "cwd": rec["cwd"]})
+        acct_write_json(os.path.join(acct_moves(), "%d.json" % pid),
+                        {"account": name, "session": rec["session"], "cwd": rec["cwd"], "attach": job})
         os.kill(pid, signal.SIGTERM)
         return True
-    args = acct_resume_args(acct_proc_args(pid), rec["session"])
+    args = ["attach", job] if job else acct_resume_args(acct_proc_args(pid), rec["session"])
     os.kill(pid, signal.SIGTERM)
     deadline = time.time() + 10
     while pid_alive(pid):
         if time.time() > deadline:
-            raise UserError("%s не закрылась за 10 секунд. Выйди из нее через /exit и продолжи командой %s acct exec %s -- --resume %s"
-                            % (acct_label(rec), acct_cli(), name, rec["session"]))
+            raise UserError("%s не закрылась за 10 секунд. Выйди из нее через /exit и продолжи командой %s acct exec %s -- %s"
+                            % (acct_label(rec), acct_cli(), name, " ".join(args)))
         time.sleep(0.2)
     acct_run_in_terminal(name, args, "Claude %s" % name, rec["cwd"])
     return False
+
+
+def acct_respawn(rec):
+    if not rec["job"]:
+        raise UserError("%s фоновая, но ее номер не записан. Перезапусти ее командой claude respawn" % acct_label(rec))
+    try:
+        proc = subprocess.run([acct_claude_bin(), "respawn", rec["job"]], env=dict(os.environ, CLAUDE_CONFIG_DIR=acct_dir(rec["account"])),
+                              stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise UserError("%s не перезапустилась, %s" % (acct_label(rec), exc))
+    if proc.returncode:
+        raise UserError("%s не перезапустилась. %s" % (acct_label(rec), (proc.stderr or proc.stdout).strip()[-300:]))
 
 
 def api_acct_move(body):
@@ -3482,13 +3581,17 @@ def api_acct_move(body):
     if rec["kind"] == "bg":
         raise UserError("%s фоновая, кнопкой ее не перенести. Останови ее командой claude stop %s и продолжи в папке через claude --resume %s"
                         % (acct_label(rec), rec["job"], rec["session"]))
+    held = acct_held_job(rec)
+    if held:
+        raise UserError("Разговор окна %s идет в фоновой сессии %s, поэтому кнопкой его не перенести. Останови ее командой claude stop %s и продолжи в папке через claude --resume %s"
+                        % (acct_label(rec), acct_label(held), held["job"], held["session"]))
     if not cred_exists(folder):
         raise UserError("В аккаунте \"%s\" не выполнен вход" % name)
     current = acct_dir(rec["account"])
     acct_link_shared(current)
     acct_link_shared(folder)
     acct_copy_project(current, folder, rec["cwd"])
-    same = acct_restart(rec, name, False)
+    same = acct_restart(rec, name, 0)
     return {"message": "%s %s в \"%s\". Claude Code спросит про сессию другого аккаунта, выбери Copy to %s and continue" % (
         acct_label(rec), "перезапускается в том же окне" if same else "закрыта в старом окне и открыта в новом окне Терминала",
         name, acct_field(name, "email") or name)}
@@ -3498,17 +3601,17 @@ def api_acct_update(body):
     rec = acct_pick(body, acct_outdated(), "Этой сессии уже нет или она на последней версии")
     name = rec["account"]
     if rec["kind"] == "bg":
-        if not rec["job"]:
-            raise UserError("%s фоновая, но ее номер не записан. Перезапусти ее командой claude respawn" % acct_label(rec))
-        try:
-            proc = subprocess.run([acct_claude_bin(), "respawn", rec["job"]], env=dict(os.environ, CLAUDE_CONFIG_DIR=acct_dir(name)),
-                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        except (OSError, subprocess.SubprocessError) as exc:
-            raise UserError("%s не перезапустилась, %s" % (acct_label(rec), exc))
-        if proc.returncode:
-            raise UserError("%s не перезапустилась. %s" % (acct_label(rec), (proc.stderr or proc.stdout).strip()[-300:]))
+        acct_respawn(rec)
         return {"message": "%s перезапущена в фоне на %s" % (acct_label(rec), rec["latest"])}
-    same = acct_restart(rec, name, True)
+    held = rec["held"]
+    if held:
+        live = held["live"]
+        if live and version_key(live["version"]) and version_key(live["version"]) < version_key(rec["latest"]):
+            acct_respawn(live)
+        same = acct_restart(rec, name, 2, held["job"])
+        return {"message": "Фоновая %s %s на %s" % (acct_label(held), "открывается в том же окне" if same
+                                                    else "открыта в новом окне Терминала", rec["latest"])}
+    same = acct_restart(rec, name, 1)
     return {"message": "%s %s на %s" % (acct_label(rec), "перезапускается в том же окне" if same
                                         else "закрыта в старом окне и открыта в новом окне Терминала", rec["latest"])}
 
@@ -3793,8 +3896,9 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
 .ac .drift { color: var(--warn); font-size: 12.5px; flex: 1; min-width: 0; }
 .stale { display: flex; flex-direction: column; gap: 6px; }
 .stale .arow { flex-wrap: nowrap; }
-.stale .sname { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.stale .arow .sub { flex: none; }
+.stale .sname { flex: 1; min-width: 35%; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stale .arow .sub { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stale .arow button { flex: none; }
 .stale button { font-size: 12.5px; padding: 3px 10px; }
 .ac .tag, .sess .main { font-size: 11.5px; font-weight: 550; color: var(--accent); border: 1px solid var(--accent); border-radius: 20px; padding: 0 8px; white-space: nowrap; }
 .sess .main { margin-left: 6px; vertical-align: 1px; }
@@ -4658,12 +4762,14 @@ function moveAsk(s) {
 function staleHtml(list) {
   if (!list.length) return "";
   return '<div class="stale"><div class="sub">Есть версия ' + esc(list[0].latest) + ", а эти сессии идут на старых</div>" + list.map((s) =>
-    '<div class="arow"><span class="sname" title="' + esc(s.short) + '">' + esc(s.title || s.short) + '</span><span class="sub">' + esc(s.version) +
-    (s.bg ? ", фоновая" : "") + (s.status === "busy" ? ", работает" : s.status === "shell" ? ", идет команда" : "") + "</span>" +
+    '<div class="arow"><span class="sname" title="' + esc(s.short) + '">' + esc(s.title || s.short) + '</span><span class="sub"' + (s.held ? ' title="' + esc(s.held) + '"' : "") + ">" + esc(s.version) +
+    (s.bg ? ", фоновая" : s.held ? ", открыта фоновая «" + esc(s.held) + "»" : "") + (s.status === "busy" ? ", работает" : s.status === "shell" ? ", идет команда" : "") + "</span>" +
     '<button data-aupdate="' + s.pid + '">Обновить</button></div>').join("") + "</div>";
 }
 
 function updateAsk(s) {
+  if (s.held) return "В окне " + (s.title ? "«" + s.title + "»" : s.short) + " открыта фоновая сессия «" + s.held + "». Обновить ее до " + s.latest +
+    " и открыть снова?" + restartRisk({status: s.held_status});
   return "Перезапустить " + awayName(s) + " на " + s.latest + "?" + restartRisk(s);
 }
 
