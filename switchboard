@@ -2354,8 +2354,7 @@ def acct_lookup(cwd):
     return acct_binding(cwd)[1]
 
 
-def acct_misplaced(data=None):
-    data = acct_dirmap() if data is None else data
+def acct_running():
     out = []
     for name in acct_names():
         for path in glob.glob(os.path.join(acct_dir(name), "sessions", "*.json")):
@@ -2364,12 +2363,44 @@ def acct_misplaced(data=None):
             cwd = rec.get("cwd") if isinstance(rec, dict) else None
             if not isinstance(pid, int) or not isinstance(cwd, str) or not pid_alive(pid):
                 continue
-            directory, bound = acct_binding(cwd, data)
-            if bound and bound != name and os.path.isdir(acct_dir(bound)):
-                fields = {k: rec.get(k) if isinstance(rec.get(k), str) else "" for k in ("name", "sessionId", "procStart", "status")}
-                out.append({"account": name, "bound": bound, "dir": directory, "cwd": cwd, "pid": pid, "title": fields["name"],
-                            "session": fields["sessionId"], "proc_start": fields["procStart"], "status": fields["status"]})
+            fields = {k: rec.get(k) if isinstance(rec.get(k), str) else ""
+                      for k in ("name", "sessionId", "procStart", "status", "version", "kind", "jobId")}
+            out.append({"account": name, "cwd": cwd, "pid": pid, "title": fields["name"], "session": fields["sessionId"],
+                        "proc_start": fields["procStart"], "status": fields["status"], "version": fields["version"],
+                        "kind": fields["kind"], "job": fields["jobId"]})
     return out
+
+
+def acct_misplaced(data=None):
+    data = acct_dirmap() if data is None else data
+    out = []
+    for rec in acct_running():
+        directory, bound = acct_binding(rec["cwd"], data)
+        if bound and bound != rec["account"] and os.path.isdir(acct_dir(bound)):
+            out.append(dict(rec, bound=bound, dir=directory))
+    return out
+
+
+def version_key(text):
+    m = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", text or "")
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def acct_latest_version():
+    try:
+        name = os.path.basename(acct_claude_bin())
+    except UserError:
+        return ""
+    return name if version_key(name) else ""
+
+
+def acct_outdated(data=None):
+    latest = acct_latest_version()
+    if not latest:
+        return []
+    moved = {r["pid"] for r in acct_misplaced(data)}
+    return [dict(r, latest=latest) for r in acct_running()
+            if r["pid"] not in moved and version_key(r["version"]) and version_key(r["version"]) < version_key(latest)]
 
 
 def acct_bound_dirs(name, data=None):
@@ -2587,7 +2618,8 @@ def acct_parent_pid(pid):
 
 def acct_proc_start(pid):
     try:
-        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+        out = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, timeout=5,
+                             env=dict(os.environ, TZ="UTC", LC_ALL="C")).stdout
     except (OSError, subprocess.SubprocessError):
         return ""
     return " ".join(out.split())
@@ -2597,9 +2629,22 @@ def acct_proc_runner(pid):
     try:
         env = subprocess.run(["ps", "-E", "-ww", "-o", "command=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.SubprocessError):
-        return 0
+        return 0, False
     found = re.findall(r"(?:^|\s)CLAUDE_ACCT_RUNNER=(\d+)(?=\s|$)", env)
-    return int(found[-1]) if found else 0
+    runner = int(found[-1]) if found else 0
+    if not runner or acct_parent_pid(pid) != runner:
+        return 0, False
+    return runner, bool(re.search(r"(?:^|\s)CLAUDE_ACCT_RUNNER_FRESH=1(?=\s|$)", env))
+
+
+def acct_proc_args(pid):
+    try:
+        out = subprocess.run(["ps", "-ww", "-o", "args=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    args = out.split()[1:]
+    return [a for i, a in enumerate(args)
+            if not (a == "--settings" and "".join(args[i + 1:i + 2]).startswith("{")) and not a.startswith("--settings={")]
 
 
 def acct_find_session():
@@ -2648,13 +2693,14 @@ def acct_interactive(rest):
 
 
 def acct_run(folder, rest):
-    binary = acct_claude_bin()
     while True:
+        binary = acct_claude_bin()
         try:
             tty = termios.tcgetattr(0)
         except (termios.error, OSError):
             tty = None
-        env = dict(os.environ, CLAUDE_CONFIG_DIR=folder, CLAUDE_ACCT_RUNNER=str(os.getpid()))
+        env = dict(os.environ, CLAUDE_CONFIG_DIR=folder, CLAUDE_ACCT_RUNNER=str(os.getpid()),
+                   CLAUDE_ACCT_RUNNER_FRESH="1")
         proc = subprocess.Popen([binary] + rest, env=env)
         handlers = {}
         for sig in (signal.SIGINT, signal.SIGQUIT):
@@ -3259,7 +3305,16 @@ def acct_away(data):
     out = {}
     for rec in sorted(acct_misplaced(data), key=lambda r: (r["dir"], r["title"], r["pid"])):
         out.setdefault(rec["bound"], []).append({"pid": rec["pid"], "short": acct_home(rec["dir"]), "account": rec["account"],
-                                                 "bound": rec["bound"], "title": rec["title"], "busy": rec["status"] == "busy"})
+                                                 "bound": rec["bound"], "title": rec["title"], "status": rec["status"]})
+    return out
+
+
+def acct_stale(data):
+    out = {}
+    for rec in sorted(acct_outdated(data), key=lambda r: (version_key(r["version"]), r["title"], r["pid"])):
+        out.setdefault(rec["account"], []).append({"pid": rec["pid"], "short": acct_home(rec["cwd"]), "title": rec["title"],
+                                                   "version": rec["version"], "latest": rec["latest"], "status": rec["status"],
+                                                   "bg": rec["kind"] == "bg"})
     return out
 
 
@@ -3267,6 +3322,7 @@ def accounts_state():
     active = acct_active()
     data = acct_dirmap()
     away = acct_away(data)
+    stale = acct_stale(data)
     items = []
     for name in acct_names():
         folder = acct_dir(name)
@@ -3292,6 +3348,7 @@ def accounts_state():
             "dirs": [{"path": d, "short": acct_home(d), "missing": not os.path.isdir(d)} for d in acct_bound_dirs(name, data)],
             "sessions": acct_live_sessions(folder),
             "away": away.get(name, []),
+            "stale": stale.get(name, []),
             "saved_email": saved if saved and email and saved != email else "",
         })
     base_account = acct_base_config().get("oauthAccount") or {}
@@ -3375,40 +3432,85 @@ def api_acct_claude(body):
     return {"message": "Открыл claude в \"%s\"" % name}
 
 
-def api_acct_move(body):
+def acct_pick(body, records, missing):
     try:
         pid = int(body.get("pid") or 0)
     except (TypeError, ValueError):
         pid = 0
-    rec = next((r for r in acct_misplaced() if r["pid"] == pid), None)
+    rec = next((r for r in records if r["pid"] == pid), None)
     if not rec or not rec["session"]:
-        raise UserError("Этой сессии уже нет или она идет в аккаунте своей папки")
-    name = rec["bound"]
-    folder = acct_dir(name)
-    if not cred_exists(folder):
-        raise UserError("В аккаунте \"%s\" не выполнен вход" % name)
+        raise UserError(missing)
     if rec["proc_start"] and acct_proc_start(pid) != " ".join(rec["proc_start"].split()):
         raise UserError("Процесс этой сессии сменился, обнови окно")
-    current = acct_dir(rec["account"])
-    acct_link_shared(current)
-    acct_link_shared(folder)
-    acct_copy_project(current, folder, rec["cwd"])
-    label = "«%s»" % rec["title"] if rec["title"] else "Сессия"
-    dialog = "Claude Code спросит про сессию другого аккаунта, выбери Copy to %s and continue" % (acct_field(name, "email") or name)
-    runner = acct_proc_runner(pid)
-    if runner and acct_parent_pid(pid) == runner:
+    return rec
+
+
+def acct_label(rec):
+    return "«%s»" % rec["title"] if rec["title"] else "Сессия"
+
+
+def acct_has_history(folder, session):
+    return bool(glob.glob(os.path.join(folder, "projects", "*", glob.escape(session) + ".jsonl")))
+
+
+def acct_restart(rec, name, need_fresh):
+    pid = rec["pid"]
+    if not acct_has_history(acct_dir(rec["account"]), rec["session"]):
+        raise UserError("%s еще без переписки, продолжать в ней нечего. Закрой ее и открой claude заново" % acct_label(rec))
+    runner, fresh = acct_proc_runner(pid)
+    if runner and (fresh or not need_fresh):
         os.makedirs(acct_moves(), mode=0o700, exist_ok=True)
         acct_write_json(os.path.join(acct_moves(), "%d.json" % pid), {"account": name, "session": rec["session"], "cwd": rec["cwd"]})
         os.kill(pid, signal.SIGTERM)
-        return {"message": "%s перезапускается в \"%s\" в том же окне. %s" % (label, name, dialog)}
+        return True
+    args = acct_resume_args(acct_proc_args(pid), rec["session"])
     os.kill(pid, signal.SIGTERM)
     deadline = time.time() + 10
     while pid_alive(pid):
         if time.time() > deadline:
-            raise UserError("%s не закрылась за 10 секунд, перенеси ее командой !%s acct move %s внутри нее" % (label, acct_cli(), name))
+            raise UserError("%s не закрылась за 10 секунд. Выйди из нее через /exit и продолжи командой %s acct exec %s -- --resume %s"
+                            % (acct_label(rec), acct_cli(), name, rec["session"]))
         time.sleep(0.2)
-    acct_run_in_terminal(name, ["--resume", rec["session"]], "Claude %s" % name, rec["cwd"])
-    return {"message": "%s закрыта в старом окне и открыта в новом окне Терминала в \"%s\". %s" % (label, name, dialog)}
+    acct_run_in_terminal(name, args, "Claude %s" % name, rec["cwd"])
+    return False
+
+
+def api_acct_move(body):
+    rec = acct_pick(body, acct_misplaced(), "Этой сессии уже нет или она идет в аккаунте своей папки")
+    name = rec["bound"]
+    folder = acct_dir(name)
+    if rec["kind"] == "bg":
+        raise UserError("%s фоновая, кнопкой ее не перенести. Останови ее командой claude stop %s и продолжи в папке через claude --resume %s"
+                        % (acct_label(rec), rec["job"], rec["session"]))
+    if not cred_exists(folder):
+        raise UserError("В аккаунте \"%s\" не выполнен вход" % name)
+    current = acct_dir(rec["account"])
+    acct_link_shared(current)
+    acct_link_shared(folder)
+    acct_copy_project(current, folder, rec["cwd"])
+    same = acct_restart(rec, name, False)
+    return {"message": "%s %s в \"%s\". Claude Code спросит про сессию другого аккаунта, выбери Copy to %s and continue" % (
+        acct_label(rec), "перезапускается в том же окне" if same else "закрыта в старом окне и открыта в новом окне Терминала",
+        name, acct_field(name, "email") or name)}
+
+
+def api_acct_update(body):
+    rec = acct_pick(body, acct_outdated(), "Этой сессии уже нет или она на последней версии")
+    name = rec["account"]
+    if rec["kind"] == "bg":
+        if not rec["job"]:
+            raise UserError("%s фоновая, но ее номер не записан. Перезапусти ее командой claude respawn" % acct_label(rec))
+        try:
+            proc = subprocess.run([acct_claude_bin(), "respawn", rec["job"]], env=dict(os.environ, CLAUDE_CONFIG_DIR=acct_dir(name)),
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise UserError("%s не перезапустилась, %s" % (acct_label(rec), exc))
+        if proc.returncode:
+            raise UserError("%s не перезапустилась. %s" % (acct_label(rec), (proc.stderr or proc.stdout).strip()[-300:]))
+        return {"message": "%s перезапущена в фоне на %s" % (acct_label(rec), rec["latest"])}
+    same = acct_restart(rec, name, True)
+    return {"message": "%s %s на %s" % (acct_label(rec), "перезапускается в том же окне" if same
+                                        else "закрыта в старом окне и открыта в новом окне Терминала", rec["latest"])}
 
 
 def api_acct_save(body):
@@ -3441,6 +3543,7 @@ ACCT_ACTIONS = {
     "/api/accounts/sync": api_acct_sync,
     "/api/accounts/rm": api_acct_rm,
     "/api/accounts/move": api_acct_move,
+    "/api/accounts/update": api_acct_update,
 }
 ACCT_LOCK = threading.Lock()
 
@@ -3688,6 +3791,11 @@ svg.wires .wl { font-size: 11.5px; fill: var(--muted); paint-order: stroke; stro
 .dirchip button:hover { color: var(--err); }
 .ac .prob { color: var(--err); font-size: 12.5px; flex: 1; }
 .ac .drift { color: var(--warn); font-size: 12.5px; flex: 1; min-width: 0; }
+.stale { display: flex; flex-direction: column; gap: 6px; }
+.stale .arow { flex-wrap: nowrap; }
+.stale .sname { flex: 1; min-width: 0; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stale .arow .sub { flex: none; }
+.stale button { font-size: 12.5px; padding: 3px 10px; }
 .ac .tag, .sess .main { font-size: 11.5px; font-weight: 550; color: var(--accent); border: 1px solid var(--accent); border-radius: 20px; padding: 0 8px; white-space: nowrap; }
 .sess .main { margin-left: 6px; vertical-align: 1px; }
 button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -4534,13 +4642,29 @@ function awayName(s) {
 
 function awayHtml(s) {
   return '<div class="arow"><span class="drift">В ' + esc(s.short) + " идет " + (s.title ? esc("«" + s.title + "»") : "сессия") +
-    " под " + esc(s.account) + (s.busy ? ", сейчас она работает" : "") + "</span>" +
+    " под " + esc(s.account) + (s.status === "busy" ? ", сейчас она работает" : "") + "</span>" +
     '<button data-amove="' + s.pid + '">Перенести сюда</button></div>';
 }
 
-function moveAsk(s) {
-  return "Перезапустить " + awayName(s) + " в " + s.bound + "?" + (s.busy ? " Она сейчас работает, и ход прервется." : "") +
+function restartRisk(s) {
+  return (s.status === "busy" ? " Она сейчас работает, и ход прервется." : s.status === "shell" ? " В ней идет фоновая команда, и она остановится." : "") +
     " Напоминания, которые сессия создала у себя, пропадут";
+}
+
+function moveAsk(s) {
+  return "Перезапустить " + awayName(s) + " в " + s.bound + "?" + restartRisk(s);
+}
+
+function staleHtml(list) {
+  if (!list.length) return "";
+  return '<div class="stale"><div class="sub">Есть версия ' + esc(list[0].latest) + ", а эти сессии идут на старых</div>" + list.map((s) =>
+    '<div class="arow"><span class="sname" title="' + esc(s.short) + '">' + esc(s.title || s.short) + '</span><span class="sub">' + esc(s.version) +
+    (s.bg ? ", фоновая" : "") + (s.status === "busy" ? ", работает" : s.status === "shell" ? ", идет команда" : "") + "</span>" +
+    '<button data-aupdate="' + s.pid + '">Обновить</button></div>').join("") + "</div>";
+}
+
+function updateAsk(s) {
+  return "Перезапустить " + awayName(s) + " на " + s.latest + "?" + restartRisk(s);
 }
 
 function dirEditor(name) {
@@ -4565,7 +4689,7 @@ function acctHtml(a) {
   const main = a.logged_in
     ? '<button data-aclaude="' + esc(a.name) + '">Открыть claude</button><button data-alogin="' + esc(a.name) + '">Войти заново</button>'
     : '<button class="primary" data-alogin="' + esc(a.name) + '">Войти</button>';
-  const away = (a.away || []).map(awayHtml).join("");
+  const away = (a.away || []).map(awayHtml).join("") + staleHtml(a.stale || []);
   const acts = '<div class="arow foot">' + main + '<span class="grow"></span><button class="ghost" data-arm="' + esc(a.name) + '">Удалить</button></div>';
   return '<div class="ac' + (a.active ? " main" : "") + '">' + head + (about ? '<div class="sub">' + esc(about) + "</div>" : "") + dirRow + prob + away + acts + "</div>";
 }
@@ -4658,6 +4782,10 @@ $("accts").addEventListener("click", (e) => {
   if (d.amove) {
     const s = astate.accounts.flatMap((a) => a.away || []).find((x) => String(x.pid) === d.amove);
     if (s) toast(moveAsk(s), "warn", {label: "Перенести", run: () => aact("/api/accounts/move", {pid: s.pid})});
+  }
+  else if (d.aupdate) {
+    const s = astate.accounts.flatMap((a) => a.stale || []).find((x) => String(x.pid) === d.aupdate);
+    if (s) toast(updateAsk(s), "warn", {label: "Обновить", run: () => aact("/api/accounts/update", {pid: s.pid})});
   }
   else if (d.ause) aact("/api/accounts/use", {name: d.ause});
   else if (d.aunbind) aact("/api/accounts/unbind", {dir: d.aunbind});
