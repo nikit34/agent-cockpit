@@ -4750,13 +4750,13 @@ function awayHtml(s) {
     '<button data-amove="' + s.pid + '">Перенести сюда</button></div>';
 }
 
-function restartRisk(s) {
+function restartRisk(s, reminders) {
   return (s.status === "busy" ? " Она сейчас работает, и ход прервется." : s.status === "shell" ? " В ней идет фоновая команда, и она остановится." : "") +
-    " Напоминания, которые сессия создала у себя, пропадут";
+    " " + reminders;
 }
 
 function moveAsk(s) {
-  return "Перезапустить " + awayName(s) + " в " + s.bound + "?" + restartRisk(s);
+  return "Перезапустить " + awayName(s) + " в " + s.bound + "?" + restartRisk(s, "После переноса проверь, остались ли в ней напоминания");
 }
 
 function staleHtml(list) {
@@ -4768,9 +4768,10 @@ function staleHtml(list) {
 }
 
 function updateAsk(s) {
+  const reminders = "Напоминания сохранятся, кроме разовых, чье время уже прошло";
   if (s.held) return "В окне " + (s.title ? "«" + s.title + "»" : s.short) + " открыта фоновая сессия «" + s.held + "». Обновить ее до " + s.latest +
-    " и открыть снова?" + restartRisk({status: s.held_status});
-  return "Перезапустить " + awayName(s) + " на " + s.latest + "?" + restartRisk(s);
+    " и открыть снова?" + restartRisk({status: s.held_status}, reminders);
+  return "Перезапустить " + awayName(s) + " на " + s.latest + "?" + restartRisk(s, reminders);
 }
 
 function dirEditor(name) {
