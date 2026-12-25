@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import argparse
+import base64
 import concurrent.futures
 import datetime
 import filecmp
@@ -322,12 +323,62 @@ def extension_setting(profile_path):
     return None
 
 
-def scan_local():
+def user_data_dir(command):
+    _, flag, rest = command.partition(" --user-data-dir=")
+    if not flag:
+        return None
+    parts = rest.split(" ")
+    for count in range(len(parts), 0, -1):
+        path = " ".join(parts[:count])
+        if os.path.isabs(path) and os.path.isdir(path):
+            return os.path.normpath(path)
+    return None
+
+
+def running_data_dirs():
+    if sys.platform != "darwin":
+        return []
+    try:
+        out = subprocess.run(["ps", "-axww", "-o", "command="], capture_output=True, text=True, errors="replace", timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    found = []
+    for line in out.splitlines():
+        binary = line.split(" --", 1)[0].rstrip()
+        for browser, _, app in BROWSER_ROOTS["darwin"]:
+            if binary.startswith("/") and binary.endswith("/%s.app/Contents/MacOS/%s" % (app, app)):
+                folder = user_data_dir(line)
+                if folder:
+                    found.append((browser, folder, app))
+    return found
+
+
+def browser_folders(pkey, known=()):
+    folders = []
+    seen = set()
+    for browser, root, app in BROWSER_ROOTS.get(pkey, []):
+        root = os.path.expanduser(os.path.expandvars(root))
+        seen.add(os.path.realpath(root))
+        folders.append((browser, root, app, None, True))
+    running = running_data_dirs()
+    live = {os.path.realpath(folder) for _, folder, _ in running}
+    for browser, folder, app in running + [tuple(k) for k in known]:
+        real = os.path.realpath(folder)
+        if real not in seen:
+            seen.add(real)
+            folders.append((browser, folder, app, folder, real in live))
+    return folders
+
+
+def known_data_dirs(data):
+    return sorted({(b["browser"], b["data_dir"], b["app"]) for b in (data or {}).get("browsers", []) if b.get("data_dir")})
+
+
+def scan_local(known=()):
     pkey = platform_key()
     items = []
     errors = []
-    for browser, root, app in BROWSER_ROOTS.get(pkey, []):
-        root = os.path.expanduser(os.path.expandvars(root))
+    for browser, root, app, data_dir, running in browser_folders(pkey, known):
         if not os.path.isdir(root):
             continue
         state = load_json(os.path.join(root, "Local State"), {}) or {}
@@ -358,7 +409,8 @@ def scan_local():
                 "google_user": info.get("user_name") or "",
                 "version": (setting or {}).get("version"),
                 "enabled": (setting or {}).get("enabled", True),
-                "open": pdir in active,
+                "open": running and pdir in active,
+                "data_dir": data_dir,
                 "device_id": data.get("bridgeDeviceId"),
                 "display_name": data.get("bridgeDisplayName"),
                 "default_name": data.get("bridgeDefaultDisplayName"),
@@ -367,7 +419,7 @@ def scan_local():
                 "auth_problem": problem,
                 "installed": installed,
             })
-        if browser == "Chrome" or any(item["installed"] for item in found):
+        if (browser == "Chrome" and not data_dir) or any(item["installed"] for item in found):
             items.extend(found)
     return {
         "computer": computer_name(),
@@ -439,16 +491,19 @@ def ssh_base(host, target, timeout=None):
     return cmd + [target]
 
 
-def scan_remote(host, prefer=None):
+def scan_remote(host, prefer=None, known=()):
     with open(os.path.realpath(__file__), "rb") as f:
         script = f.read()
     python = host.get("python", "python3")
+    command = "%s -I - --scan-json" % python
+    if known:
+        command += " " + base64.b64encode(json.dumps(known).encode()).decode()
     last_error = "нет адреса ssh в hosts.json"
     targets = ssh_targets(host)
     if prefer in targets:
         targets = [prefer] + [t for t in targets if t != prefer]
     for target in targets:
-        cmd = ssh_base(host, target) + ["%s -I - --scan-json" % python]
+        cmd = ssh_base(host, target) + [command]
         try:
             proc = subprocess.run(cmd, input=script, capture_output=True, timeout=60)
         except subprocess.TimeoutExpired:
@@ -474,7 +529,10 @@ def scan_remotes(hosts, only=None):
         return {}
     inventory = load_json(INVENTORY_FILE, {}) or {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(todo)) as pool:
-        futures = {h["name"]: pool.submit(scan_remote, h, (inventory.get(h["name"]) or {}).get("via")) for h in todo}
+        futures = {}
+        for h in todo:
+            cached = inventory.get(h["name"]) or {}
+            futures[h["name"]] = pool.submit(scan_remote, h, cached.get("via"), known_data_dirs(cached))
     return {name: future.result() for name, future in futures.items()}
 
 
@@ -493,7 +551,7 @@ def collect(offline=False, only=None, scanned=None):
                 if cached:
                     result[name] = dict(cached, stale=True)
                 continue
-            data = scan_local()
+            data = scan_local(known_data_dirs(cached))
             data["local"] = True
             result[name] = data
             continue
@@ -721,8 +779,16 @@ def bridge_name(rec):
     return rec.get("display_name") or rec.get("default_name") or ""
 
 
+def profile_id(rec):
+    pdir = rec.get("profile_dir") or ""
+    if not rec.get("data_dir"):
+        return pdir
+    folder = os.path.basename(rec["data_dir"])
+    return folder if pdir == "Default" else "%s/%s" % (folder, pdir)
+
+
 def profile_label(rec):
-    label = "%s/%s" % (rec.get("browser"), rec.get("profile_dir"))
+    label = "%s/%s" % (rec.get("browser"), profile_id(rec))
     if rec.get("profile_name"):
         label += " \"%s\"" % rec["profile_name"]
     return label
@@ -849,7 +915,8 @@ def print_browsers(hosts, result, records, labels):
 
 
 def rec_key(rec):
-    return "%s|%s|%s" % (rec["host"], rec["browser"], rec["profile_dir"])
+    key = "%s|%s|%s" % (rec["host"], rec["browser"], rec["profile_dir"])
+    return "%s|%s" % (key, rec["data_dir"]) if rec.get("data_dir") else key
 
 
 def account_mismatch(cfg, rec):
@@ -876,7 +943,7 @@ def session_view(cfg, records, labels):
         return view
     found = find_by_device(records, cfg["paired_id"])
     if not found:
-        view["problems"].append("нет в инвентаре, браузер переустановлен или на неизвестном компьютере")
+        view["problems"].append("не найден, браузер переустановлен, закрыт или на неизвестном компьютере")
         return view
     rec = found[0]
     view["target_key"] = rec_key(rec)
@@ -981,11 +1048,11 @@ def match_target(query, records, need_device=True):
     else:
         pool = with_dev
         rl = ql
-    fields = ("profile_dir", "profile_name", "google_user", "display_name", "default_name")
-    hits = [r for r in pool if any((r.get(f) or "").lower() == rl for f in fields)]
+    fields = ("profile_name", "google_user", "display_name", "default_name")
+    hits = [r for r in pool if profile_id(r).lower() == rl or any((r.get(f) or "").lower() == rl for f in fields)]
     if not hits and "/" in rl:
         br, _, pd = rl.partition("/")
-        hits = [r for r in pool if r.get("browser", "").lower() == br and r.get("profile_dir", "").lower() == pd]
+        hits = [r for r in pool if r.get("browser", "").lower() == br and profile_id(r).lower() == pd]
     if not hits and sep and not rl:
         hits = pool
     return hits
@@ -1085,7 +1152,7 @@ def enable_key(cfg):
 def do_pin(rec, targets, labels, force=False, name=None):
     if not rec.get("device_id"):
         raise UserError("%s еще не выходил на мост, закреплять нечего" % where(rec))
-    name = name or rec.get("alias") or bridge_name(rec) or rec["profile_dir"]
+    name = name or rec.get("alias") or bridge_name(rec) or profile_id(rec)
     value = {"pairedDeviceId": rec["device_id"], "pairedDeviceName": name}
     results = []
 
@@ -1157,6 +1224,10 @@ def open_command(rec, host, url):
     plat = rec.get("platform")
     flag = "--profile-directory=%s" % rec["profile_dir"]
     extra = [url] if url else []
+    if rec.get("data_dir"):
+        if not rec.get("open"):
+            raise UserError("Этот %s запускает другая программа со своими настройками, открой его через нее" % rec["browser"])
+        extra = ["--user-data-dir=%s" % rec["data_dir"]] + extra
     if plat == "darwin":
         return ["open", "-na", rec["app"], "--args", flag] + extra
     if plat == "linux":
@@ -1383,6 +1454,8 @@ def can_open(rec, host):
 
 
 def profile_title(rec):
+    if rec.get("data_dir"):
+        return "%s (отдельный %s)" % (rec.get("alias") or rec.get("display_name") or profile_id(rec), rec["browser"])
     title = rec.get("alias") or rec.get("profile_name") or rec.get("google_user") or rec.get("profile_dir")
     if rec.get("browser") and rec["browser"] != "Chrome":
         title += " (%s)" % rec["browser"]
@@ -1447,7 +1520,7 @@ def session_node(cfg, records, tree_email):
         found = find_by_device(records, cfg["paired_id"])
         if not found:
             node["state"] = "missing"
-            node["problem"] = "Профиля \"%s\" больше нет" % (cfg.get("paired_name") or short(cfg["paired_id"]))
+            node["problem"] = "Браузер \"%s\" не найден" % (cfg.get("paired_name") or short(cfg["paired_id"]))
         else:
             rec = found[0]
             node["current"] = rec_key(rec)
@@ -3717,7 +3790,8 @@ def main(argv):
     if argv and argv[0] == "acct":
         return acct_main(argv[1:])
     if argv and argv[0] == "--scan-json":
-        sys.stdout.write(json.dumps(scan_local(), ensure_ascii=True))
+        known = json.loads(base64.b64decode(argv[1])) if len(argv) > 1 else ()
+        sys.stdout.write(json.dumps(scan_local(known), ensure_ascii=True))
         return 0
     migrate_conf()
     args = build_parser().parse_args(argv)
